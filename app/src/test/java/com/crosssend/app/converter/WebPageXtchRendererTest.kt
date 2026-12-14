@@ -561,4 +561,372 @@ class WebPageXtchRendererTest {
             assertFalse("Expected non-tracker host to be allowed: '$host'", WebPageXtchRenderer.isTrackerHost(host))
         }
     }
+
+    @Test
+    fun `computeSmartPageCuts splits tall soft containers cleanly between text lines instead of leaving half-empty pages`() {
+        val pageH = 600
+        // Soft container spanning y=160..680 (height 520px) filled with 22px text lines
+        val textLines = (0 until 32).map { idx ->
+            val top = 20 + idx * 24
+            LayoutBox(top = top, bottom = top + 20, isKeepBlock = false)
+        }
+        val boxes = textLines + listOf(
+            LayoutBox(top = 160, bottom = 680, isKeepBlock = true, isSoftKeepBlock = true)
+        )
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 800,
+            pageHeight = pageH,
+            firstContentTop = 20,
+            rawBoxes = boxes
+        )
+
+        assertEquals(2, cuts.size)
+        val p1Fill = cuts[0].second - cuts[0].first
+        assertTrue("Expected Page 1 to fill >= 520px instead of half-empty break at 160, got $p1Fill", p1Fill >= 520)
+        assertEquals(cuts[0].second, cuts[1].first)
+    }
+
+    @Test
+    fun `computeSmartPageCuts keeps compact soft containers near bottom intact while protecting hard media`() {
+        val pageH = 600
+        val boxes = listOf(
+            LayoutBox(top = 20, bottom = 460, isKeepBlock = false),
+            // Compact soft box near bottom (>= 55% of page = 330px -> candidate ~476 >= 330)
+            LayoutBox(top = 480, bottom = 640, isKeepBlock = true, isSoftKeepBlock = true),
+            LayoutBox(top = 660, bottom = 900, isKeepBlock = false)
+        )
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 920,
+            pageHeight = pageH,
+            firstContentTop = 20,
+            rawBoxes = boxes
+        )
+
+        assertEquals(2, cuts.size)
+        assertTrue("Expected compact bottom soft container to move cleanly to Page 2 (cut <= 480), got ${cuts[0].second}", cuts[0].second <= 480)
+        assertEquals(cuts[0].second, cuts[1].first)
+        assertTrue("Expected Page 2 to enclose full soft container", cuts[1].second >= 640)
+    }
+
+    @Test
+    fun `computeSmartPageCuts balances text before a large hard media block instead of leaving a half-empty page`() {
+        val pageH = 600
+        // ~1.33 pages of text lines (0..800), followed by a 380px HARD_MEDIA image (820..1200)
+        // Greedy would pack Page 1 to ~590px and Page 2 would only hold ~210px (590..800) before the image!
+        val boxes = mutableListOf<LayoutBox>()
+        var y = 0
+        while (y < 800) {
+            boxes.add(LayoutBox(top = y, bottom = y + 20, kind = BoxKind.TEXT_LINE))
+            y += 24
+        }
+        boxes.add(LayoutBox(top = 820, bottom = 1200, isKeepBlock = true, kind = BoxKind.HARD_MEDIA))
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 1220,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertEquals(3, cuts.size)
+        val p1Fill = cuts[0].second - cuts[0].first
+        val p2Fill = cuts[1].second - cuts[1].first
+        assertTrue("Expected DP to balance Page 1 and Page 2 (p1=$p1Fill, p2=$p2Fill)", p1Fill >= 350 && p2Fill >= 350)
+        assertTrue("Expected Page 2 to end cleanly before image at 820, got ${cuts[1].second}", cuts[1].second <= 820)
+        assertTrue("Expected Page 3 to enclose full image 820..1200, got ${cuts[2]}", cuts[2].first <= 820 && cuts[2].second >= 1200)
+    }
+
+    @Test
+    fun `computeSmartPageCuts balances trailing lines on two-page documents instead of leaving a 1-2 line last page`() {
+        val pageH = 600
+        // 28 text lines * 24px = 672px total (just over 1 page)
+        val boxes = (0 until 28).map { idx ->
+            val top = idx * 24
+            LayoutBox(top = top, bottom = top + 20, kind = BoxKind.TEXT_LINE)
+        }
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 680,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertEquals(2, cuts.size)
+        val p2Fill = cuts[1].second - cuts[1].first
+        assertTrue("Expected balanced last page (>= 100px) instead of tiny sliver, got $p2Fill", p2Fill >= 100)
+        assertEquals(cuts[0].second, cuts[1].first)
+    }
+
+    @Test
+    fun `computeSmartPageCuts prevents cascading pull-ups into half-empty pages while respecting widow orphan and soft boxes`() {
+        val pageH = 600
+        // Continuous text lines, with a widow/orphan pair and a soft container near the end of Page 1
+        val boxes = (0 until 45).map { idx ->
+            val top = idx * 24
+            LayoutBox(top = top, bottom = top + 20, kind = BoxKind.TEXT_LINE)
+        } + listOf(
+            LayoutBox(top = 528, bottom = 572, isKeepBlock = true, kind = BoxKind.WIDOW_ORPHAN),
+            LayoutBox(top = 576, bottom = 644, isKeepBlock = true, isSoftKeepBlock = true, kind = BoxKind.SOFT_CONTAINER)
+        )
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 1100,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertEquals(2, cuts.size)
+        val p1Fill = cuts[0].second - cuts[0].first
+        assertTrue("Expected Page 1 to stay well-filled (>= 500px), got $p1Fill", p1Fill >= 500)
+        // Should break cleanly before SOFT_CONTAINER (576) and after WIDOW_ORPHAN (572)
+        assertTrue("Expected cut between 572 and 576, got ${cuts[0].second}", cuts[0].second in 572..576)
+    }
+
+    @Test
+    fun `computeSmartPageCuts keeps HEADING_KEEP attached to following content`() {
+        val pageH = 600
+        val boxes = mutableListOf<LayoutBox>()
+        var y = 0
+        while (y < 528) {
+            boxes.add(LayoutBox(top = y, bottom = y + 20, kind = BoxKind.TEXT_LINE))
+            y += 24
+        }
+        // Heading at 540..570 + lead at 570..616
+        boxes.add(LayoutBox(top = 540, bottom = 570, kind = BoxKind.TEXT_LINE))
+        boxes.add(LayoutBox(top = 576, bottom = 596, kind = BoxKind.TEXT_LINE))
+        boxes.add(LayoutBox(top = 600, bottom = 620, kind = BoxKind.TEXT_LINE))
+        boxes.add(LayoutBox(top = 540, bottom = 616, isKeepBlock = true, kind = BoxKind.HEADING_KEEP))
+        boxes.add(LayoutBox(top = 624, bottom = 900, kind = BoxKind.TEXT_LINE))
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 920,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertEquals(2, cuts.size)
+        assertTrue("Expected heading + lead (540..616) to move together to Page 2 (cut <= 540), got ${cuts[0].second}", cuts[0].second <= 540)
+    }
+
+    @Test
+    fun `computeSmartPageCuts handles oversized unbreakable element via forced splits without hanging`() {
+        val pageH = 600
+        // Single huge box > pageH (no text lines inside)
+        val boxes = listOf(
+            LayoutBox(top = 0, bottom = 1500, isKeepBlock = true, kind = BoxKind.HARD_MEDIA)
+        )
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 1500,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertTrue("Expected 3 pages for 1500px content, got ${cuts.size}", cuts.size in 2..3)
+        for (c in cuts) {
+            assertTrue("Expected positive span for $c", c.second > c.first)
+            assertTrue("Expected span <= pageH for $c", c.second - c.first <= pageH)
+        }
+        assertEquals(0, cuts.first().first)
+        assertEquals(1500, cuts.last().second)
+    }
+
+    @Test
+    fun `computeSmartPageCuts ignores trailing empty padding after contentBottom`() {
+        val pageH = 600
+        val boxes = listOf(
+            LayoutBox(top = 0, bottom = 590, kind = BoxKind.TEXT_LINE)
+        )
+
+        val cuts = WebPageXtchRenderer.computeSmartPageCuts(
+            totalHeight = 700,
+            pageHeight = pageH,
+            firstContentTop = 0,
+            rawBoxes = boxes
+        )
+
+        assertEquals(1, cuts.size)
+        assertEquals(0, cuts[0].first)
+        assertTrue(cuts[0].second in 590..600)
+    }
+
+    @Test
+    fun `buildPreparePageJs and buildPrepareAndMeasureJs include media max-height cap, ad collapse, and BoxKind codes`() {
+        val prepJs = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true
+        )
+        assertTrue(prepJs.contains("var maxMediaDisplayH = Math.max(240, Math.floor(pageH * 0.62));"))
+        assertTrue(prepJs.contains("if ((mrCap.height / Math.max(1, mrCap.width)) >= 2.2 && mrCap.height > pageH * 1.15) continue;"))
+        assertTrue(prepJs.contains("if (mcsCap.position === 'absolute')"))
+        assertTrue(prepJs.contains("var emptySlotEls = document.querySelectorAll('div, section, aside, ins');"))
+        assertTrue(prepJs.contains("min-height', '0px', 'important'"))
+        assertTrue(prepJs.contains("var spaceCapEls = document.querySelectorAll("))
+
+        val measureJs = WebPageXtchRenderer.buildPrepareAndMeasureJs(360, 600)
+        assertTrue(measureJs.contains("boxes.push([ht, hb, 3]);"))
+        assertTrue(measureJs.contains("boxes.push([ht, leadEnd, 3]);"))
+        assertTrue(measureJs.contains("boxes.push([orphanTop, orphanBot, 4]);"))
+        assertTrue(measureJs.contains("boxes.push([widowTop, widowBot, 4]);"))
+    }
+
+    @Test
+    fun `buildPreparePageJs protects carousels and annotated graphics and freezes videos`() {
+        val prepJs = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true
+        )
+
+        // Should NOT force blanket svg height: auto !important or global opacity: 1 !important
+        assertFalse(prepJs.contains("img, svg, video, iframe, table { max-width: 100% !important; height: auto !important; }"))
+        assertFalse(prepJs.contains("text-shadow: none !important; opacity: 1 !important;"))
+
+        // Universal carousel & annotated graphic protection, wide-float unfloating, collapsed menu cleanup, ad collapse, and video freezing
+        assertTrue(prepJs.contains("function isClippedHorizontallyByAncestor(el)"))
+        assertTrue(prepJs.contains("function isInsideAnnotatedGraphic(el)"))
+        assertTrue(prepJs.contains("data-xtch-annotated-graphic"))
+        assertTrue(prepJs.contains("flCs.float === 'left' || flCs.float === 'right'"))
+        assertTrue(prepJs.contains("[aria-expanded=\"false\"][aria-controls]"))
+        assertTrue(prepJs.contains("skip advertisement"))
+        assertTrue(prepJs.contains("var freezeVideosForPrint = function()"))
+
+        val measureJs = WebPageXtchRenderer.buildPrepareAndMeasureJs(360, 600)
+        assertTrue(measureJs.contains("video[poster]"))
+        assertTrue(measureJs.contains("leadImageDataUrl"))
+        assertTrue(measureJs.contains("rect(0px, 0px, 0px, 0px)"))
+        assertTrue(measureJs.contains("data-xtch-annotated-graphic=\"1\""))
+    }
+
+    @Test
+    fun `buildPreparePageJs unlocks scroll-locked roots, hides full-screen CMP modals, and untraps scroll containers`() {
+        val prepJs = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true
+        )
+
+        assertTrue(prepJs.contains("sp-message-open|swg-disable-scroll|fides-no-scroll"))
+        assertTrue(prepJs.contains("rn.style.setProperty('position', 'static', 'important');"))
+        assertTrue(prepJs.contains("html { position: static !important;"))
+        assertTrue(prepJs.contains("var isModalOrCmp = bannerRe.test(idCls)"))
+        assertTrue(prepJs.contains("var ancScroll = mainAnchor ? mainAnchor.parentElement : null;"))
+    }
+
+    @Test
+    fun `computeContentCropWidth crops zoomed-out viewport and preserves normal widths`() {
+        // Normal 1:1 or full-width layout -> keep viewW
+        assertEquals(
+            480,
+            WebPageXtchRenderer.computeContentCropWidth(
+                viewW = 480,
+                actualCssW = 360,
+                cssW = 360,
+                cssToViewScale = 480f / 360f,
+                measuredDpr = 480f / 360f
+            )
+        )
+        // Zoomed-out layout (e.g., vvScale = 0.666 -> 360 CSS px fills 320 of 480 px)
+        assertEquals(
+            320,
+            WebPageXtchRenderer.computeContentCropWidth(
+                viewW = 480,
+                actualCssW = 360,
+                cssW = 360,
+                cssToViewScale = 320f / 360f,
+                measuredDpr = 480f / 360f
+            )
+        )
+        // Bogus / low DPR or out-of-range crop -> fallback to viewW
+        assertEquals(
+            480,
+            WebPageXtchRenderer.computeContentCropWidth(
+                viewW = 480,
+                actualCssW = 360,
+                cssW = 360,
+                cssToViewScale = 0.5f,
+                measuredDpr = 0.4f
+            )
+        )
+        assertEquals(
+            480,
+            WebPageXtchRenderer.computeContentCropWidth(
+                viewW = 480,
+                actualCssW = 360,
+                cssW = 360,
+                cssToViewScale = 100f / 360f,
+                measuredDpr = 1.33f
+            )
+        )
+    }
+
+    @Test
+    fun `buildPreparePageJs supports freezeMedia gating, smart poster selection, hero unstacking, and centered tall media`() {
+        val noFreezeJs = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true,
+            freezeMedia = false
+        )
+        assertTrue(noFreezeJs.contains("minimum-scale=1.0"))
+        assertTrue(noFreezeJs.contains(Regex("""if \(false\) \{\s*freezeVideosForPrint\(\);""")))
+
+        val freezeJs = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true,
+            freezeMedia = true
+        )
+        assertTrue(freezeJs.contains(Regex("""if \(true\) \{\s*freezeVideosForPrint\(\);""")))
+        assertTrue(freezeJs.contains("nonUniformRatio"))
+        assertTrue(freezeJs.contains("xtchFallbackSrc"))
+        assertTrue(freezeJs.contains("xtchHeroUnstacked"))
+        assertTrue(freezeJs.contains("melCap.style.setProperty('display', 'block', 'important');"))
+
+        val freezeIdx = freezeJs.indexOf("freezeVideosForPrint();")
+        val heroIdx = freezeJs.indexOf("xtchHeroUnstacked")
+        val capIdx = freezeJs.indexOf("var maxMediaDisplayH")
+        assertTrue(freezeIdx in 1 until heroIdx)
+        assertTrue(heroIdx in 1 until capIdx)
+    }
+
+    @Test
+    fun `XtchFooterStyle fromPrefValue and computeProgressBarWidthPx behave monotonically`() {
+        assertEquals(WebPageXtchRenderer.XtchFooterStyle.OFF, WebPageXtchRenderer.XtchFooterStyle.fromPrefValue("off"))
+        assertEquals(WebPageXtchRenderer.XtchFooterStyle.PROGRESS_BAR, WebPageXtchRenderer.XtchFooterStyle.fromPrefValue("progress_bar"))
+        assertEquals(WebPageXtchRenderer.XtchFooterStyle.PAGE_NUMBERS, WebPageXtchRenderer.XtchFooterStyle.fromPrefValue("page_numbers"))
+        assertEquals(WebPageXtchRenderer.XtchFooterStyle.BOTH, WebPageXtchRenderer.XtchFooterStyle.fromPrefValue("BOTH"))
+        assertEquals(null, WebPageXtchRenderer.XtchFooterStyle.fromPrefValue("unknown"))
+
+        val trackW = 400
+        val w0 = WebPageXtchRenderer.computeProgressBarWidthPx(trackW, pageIndex = 0, totalPages = 10)
+        val wMid = WebPageXtchRenderer.computeProgressBarWidthPx(trackW, pageIndex = 4, totalPages = 10)
+        val wLast = WebPageXtchRenderer.computeProgressBarWidthPx(trackW, pageIndex = 9, totalPages = 10)
+        assertTrue(w0 in 1 until wMid)
+        assertTrue(wMid < wLast)
+        assertEquals(trackW, wLast)
+        assertEquals(trackW, WebPageXtchRenderer.computeProgressBarWidthPx(trackW, pageIndex = 0, totalPages = 1))
+        assertEquals(0, WebPageXtchRenderer.computeProgressBarWidthPx(0, pageIndex = 0, totalPages = 5))
+    }
+
+    @Test
+    fun `buildPreparePageJs includes conservative universal footer and recommendation pruning`() {
+        val js = WebPageXtchRenderer.buildPreparePageJs(
+            fallbackCssW = 360,
+            fallbackCssH = 600,
+            lightenDark = true
+        )
+        assertTrue(js.contains("function measureProseStats(rootEl)"))
+        assertTrue(js.contains("var wikiKeepHeadingRe ="))
+        assertTrue(js.contains("footer, [role=\"contentinfo\"]"))
+        assertTrue(js.contains("bestArticleStats.nonLinkPChars >= docPChars * 0.50"))
+        assertTrue(js.contains("sStats.nonLinkPChars >= 500 && sStats.linkDensity < 0.30"))
+    }
 }

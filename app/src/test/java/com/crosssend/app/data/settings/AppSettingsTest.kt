@@ -130,4 +130,9 @@ class AppSettingsTest {
             AppSettings.sanitizeFolderPath("\\library\\..\\sub\\", AppSettings.DEFAULT_BOOKS_FOLDER)
         )
     }
+
+    @Test
+    fun `showCardDeleteButton defaults to false`() {
+        assertFalse(AppSettings().showCardDeleteButton)
+    }
 }

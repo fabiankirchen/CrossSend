@@ -6,58 +6,52 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.R
 import com.crosssend.app.converter.DocumentProcessor
 import com.crosssend.app.converter.EInkImageOptimizer
+import com.crosssend.app.data.model.SyncStatus
 import com.crosssend.app.network.CrossPointDeviceClient
+import com.crosssend.app.network.CrossPointFontsInfo
 import com.crosssend.app.network.CrossPointSettingItem
 import com.crosssend.app.network.CrossPointStatus
 import com.crosssend.app.network.LocalDeviceHostValidator
 import com.crosssend.app.network.RemoteDavItem
 import com.crosssend.app.network.WebDavClient
 import com.crosssend.app.network.WifiConnectionState
-import com.crosssend.app.ui.screens.CatalogPlugin
-import com.crosssend.app.ui.screens.PluginInstallOutcome
-import com.crosssend.app.ui.screens.SdDownloadOutcome
-import com.crosssend.app.ui.screens.SdPluginInfo
-import com.crosssend.app.ui.screens.deleteItemFromSdCard
-import com.crosssend.app.ui.screens.downloadItemFromSdCard
-import com.crosssend.app.ui.screens.ensureInsideDirectory
-import com.crosssend.app.ui.screens.fetchPluginCatalog
-import com.crosssend.app.ui.screens.installCatalogPluginToDevice
-import com.crosssend.app.ui.screens.isAllowedPluginConfigPath
-import com.crosssend.app.ui.screens.isSafeSdCardPath
-import com.crosssend.app.ui.screens.parentSdCardPath
-import com.crosssend.app.ui.screens.parseManifestPermissions
-import com.crosssend.app.ui.screens.uploadUriToSdCard
+import com.crosssend.app.network.SdDownloadOutcome
+import com.crosssend.app.network.deleteItemFromSdCard
+import com.crosssend.app.network.downloadItemFromSdCard
+import com.crosssend.app.network.ensureInsideDirectory
+import com.crosssend.app.network.isSafeSdCardPath
+import com.crosssend.app.network.parentSdCardPath
+import com.crosssend.app.network.uploadUriToSdCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.Locale
 
 /**
  * ViewModel for the CrossPoint device management screen: connection state, device status,
- * reader hardware settings, SD card file explorer, vector font upload, SD plugins, and plugin store.
+ * reader hardware settings, SD card file explorer, font upload, and device Web-UI.
  */
-class DeviceViewModel(application: Application) : AndroidViewModel(application) {
+class DeviceViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(application) {
 
     private val app: CrossSendApp
         get() = getApplication()
@@ -84,42 +78,26 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
     private val _status = MutableStateFlow<CrossPointStatus?>(null)
     val status: StateFlow<CrossPointStatus?> = _status.asStateFlow()
 
+    private val _fontsInfo = MutableStateFlow<CrossPointFontsInfo?>(null)
+    val fontsInfo: StateFlow<CrossPointFontsInfo?> = _fontsInfo.asStateFlow()
+
     private val _settingsList = MutableStateFlow<List<CrossPointSettingItem>>(emptyList())
     val settingsList: StateFlow<List<CrossPointSettingItem>> = _settingsList.asStateFlow()
 
     private val _isLoadingSettings = MutableStateFlow(false)
     val isLoadingSettings: StateFlow<Boolean> = _isLoadingSettings.asStateFlow()
 
-    // SD Plugins & Store
-    private val _sdPlugins = MutableStateFlow<List<SdPluginInfo>>(emptyList())
-    val sdPlugins: StateFlow<List<SdPluginInfo>> = _sdPlugins.asStateFlow()
+    private val _settingsLoadError = MutableStateFlow<String?>(null)
+    val settingsLoadError: StateFlow<String?> = _settingsLoadError.asStateFlow()
 
-    private val _isLoadingPlugins = MutableStateFlow(false)
-    val isLoadingPlugins: StateFlow<Boolean> = _isLoadingPlugins.asStateFlow()
+    private var loadDeviceJob: Job? = null
+    private var loadDirectoryJob: Job? = null
 
-    private val _catalogPlugins = MutableStateFlow<List<CatalogPlugin>>(emptyList())
-    val catalogPlugins: StateFlow<List<CatalogPlugin>> = _catalogPlugins.asStateFlow()
-
-    private val _isLoadingCatalog = MutableStateFlow(false)
-    val isLoadingCatalog: StateFlow<Boolean> = _isLoadingCatalog.asStateFlow()
-
-    private val _installingPluginName = MutableStateFlow<String?>(null)
-    val installingPluginName: StateFlow<String?> = _installingPluginName.asStateFlow()
-
-    private val _pluginStoreSearchQuery = MutableStateFlow("")
-    val pluginStoreSearchQuery: StateFlow<String> = _pluginStoreSearchQuery.asStateFlow()
-
-    private val _pluginStoreSelectedFilter = MutableStateFlow(0)
-    val pluginStoreSelectedFilter: StateFlow<Int> = _pluginStoreSelectedFilter.asStateFlow()
-
-    private val _pluginToConfigure = MutableStateFlow<SdPluginInfo?>(null)
-    val pluginToConfigure: StateFlow<SdPluginInfo?> = _pluginToConfigure.asStateFlow()
-
-    private val _deviceWebUiUrl = MutableStateFlow<String?>(null)
+    private val _deviceWebUiUrl = MutableStateFlow<String?>(savedStateHandle.get<String>("device_web_ui_url"))
     val deviceWebUiUrl: StateFlow<String?> = _deviceWebUiUrl.asStateFlow()
 
     // SD Card Explorer
-    private val _currentDirectory = MutableStateFlow("/")
+    private val _currentDirectory = MutableStateFlow(savedStateHandle.get<String>("device_sd_dir") ?: "/")
     val currentDirectory: StateFlow<String> = _currentDirectory.asStateFlow()
 
     private val _remoteFiles = MutableStateFlow<List<RemoteDavItem>>(emptyList())
@@ -137,11 +115,14 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
     private val _isDownloadingFile = MutableStateFlow(false)
     val isDownloadingFile: StateFlow<Boolean> = _isDownloadingFile.asStateFlow()
 
+    private val _downloadingFilePath = MutableStateFlow<String?>(null)
+    val downloadingFilePath: StateFlow<String?> = _downloadingFilePath.asStateFlow()
+
     private val _isUploadingFont = MutableStateFlow(false)
     val isUploadingFont: StateFlow<Boolean> = _isUploadingFont.asStateFlow()
 
-    private val _uiEvents = MutableSharedFlow<UiMessage>(extraBufferCapacity = 16)
-    val uiEvents: SharedFlow<UiMessage> = _uiEvents.asSharedFlow()
+    private val _uiEvents = kotlinx.coroutines.channels.Channel<UiMessage>(kotlinx.coroutines.channels.Channel.BUFFERED)
+    val uiEvents: kotlinx.coroutines.flow.Flow<UiMessage> = _uiEvents.receiveAsFlow()
 
     init {
         viewModelScope.launch {
@@ -155,25 +136,38 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateQuickLanAddress(rawUrl: String): Boolean {
-        val normalized = LocalDeviceHostValidator.normalizeLocalDeviceUrl(rawUrl)
-        if (normalized == null) {
-            _uiEvents.tryEmit(UiMessage.Resource(R.string.device_error_invalid_address))
-            return false
+    fun updateQuickLanAddress(rawUrl: String, onResult: (Boolean) -> Unit = {}) {
+        val fastNormalized = LocalDeviceHostValidator.normalizeLocalDeviceUrlFast(rawUrl)
+        if (fastNormalized != null) {
+            app.wifiManager.setLanBaseUrl(fastNormalized, markTrusted = true)
+            app.webDavClient.updateBaseUrl(fastNormalized)
+            _currentBaseUrl.value = fastNormalized
+            _lanBaseUrl.value = fastNormalized
+            _uiEvents.trySend(UiMessage.Resource(R.string.device_quick_address_saved, listOf(fastNormalized)))
+            onResult(true)
+            return
         }
-        app.wifiManager.setLanBaseUrl(normalized)
-        app.webDavClient.updateBaseUrl(normalized)
-        _currentBaseUrl.value = normalized
-        _lanBaseUrl.value = normalized
-        _uiEvents.tryEmit(UiMessage.Resource(R.string.device_quick_address_saved, listOf(normalized)))
-        return true
+        viewModelScope.launch(Dispatchers.IO) {
+            val normalized = LocalDeviceHostValidator.normalizeLocalDeviceUrl(rawUrl)
+            if (normalized == null) {
+                _uiEvents.send(UiMessage.Resource(R.string.device_error_invalid_address))
+                withContext(Dispatchers.Main) { onResult(false) }
+            } else {
+                app.wifiManager.setLanBaseUrl(normalized, markTrusted = true)
+                app.webDavClient.updateBaseUrl(normalized)
+                _currentBaseUrl.value = normalized
+                _lanBaseUrl.value = normalized
+                _uiEvents.send(UiMessage.Resource(R.string.device_quick_address_saved, listOf(normalized)))
+                withContext(Dispatchers.Main) { onResult(true) }
+            }
+        }
     }
 
-    fun updateConnectionConfig(ssid: String, rawUrl: String): Boolean {
+    fun updateConnectionConfig(ssid: String, rawUrl: String, onResult: (Boolean) -> Unit = {}) {
         val cleanSsid = ssid.trim().ifBlank { "Cross" }
         app.wifiManager.setApSsid(cleanSsid)
         _apSsid.value = cleanSsid
-        return updateQuickLanAddress(rawUrl)
+        updateQuickLanAddress(rawUrl, onResult)
     }
 
     fun connectOrDiscover() {
@@ -191,24 +185,13 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         app.wifiManager.cancelConnectionAttempt()
     }
 
-    fun refreshStatus() {
-        if (!app.wifiManager.isConnected()) return
-        val baseUrl = _currentBaseUrl.value
-        viewModelScope.launch {
-            val statusRes = app.deviceClient.fetchStatus(baseUrl)
-            if (statusRes.isSuccess) {
-                val st = statusRes.getOrNull()
-                _status.value = st
-                persistDetectedModelIfSpecific(st)
-            }
-        }
-    }
-
     fun loadDeviceData() {
         if (!app.wifiManager.isConnected()) return
         val baseUrl = _currentBaseUrl.value
-        viewModelScope.launch {
+        loadDeviceJob?.cancel()
+        loadDeviceJob = viewModelScope.launch {
             _isLoadingSettings.value = true
+            _settingsLoadError.value = null
             try {
                 val statusRes = app.deviceClient.fetchStatus(baseUrl)
                 if (statusRes.isSuccess) {
@@ -216,18 +199,36 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
                     _status.value = st
                     persistDetectedModelIfSpecific(st)
                 }
+                val fonts = app.deviceClient.fetchFonts(baseUrl)
+                if (fonts != null) {
+                    _fontsInfo.value = fonts
+                }
                 val settingsRes = app.deviceClient.fetchSettings(baseUrl)
                 if (settingsRes.isSuccess) {
-                    _settingsList.value = settingsRes.getOrDefault(emptyList())
+                    val items = settingsRes.getOrDefault(emptyList())
+                    _settingsList.value = items
+                    _settingsLoadError.value = null
+                    withContext(Dispatchers.IO) {
+                        com.crosssend.app.data.settings.CrossPointReaderSettingsCache.save(
+                            app,
+                            com.crosssend.app.data.settings.CrossPointReaderSettingsCache.parseFromDeviceSettings(items)
+                        )
+                    }
+                } else {
+                    _settingsLoadError.value = settingsRes.exceptionOrNull()?.message
+                        ?: app.resources.getString(R.string.dev_settings_load_error)
                 }
             } finally {
                 _isLoadingSettings.value = false
             }
-            loadSdPlugins()
         }
     }
 
-    fun updateSetting(key: String, newValue: Any) {
+    fun updateSetting(key: String, newValue: Any, localizedLabel: String? = null) {
+        val previousItem = _settingsList.value.firstOrNull { it.key == key }
+        val settingLabel = localizedLabel?.takeIf { it.isNotBlank() }
+            ?: previousItem?.name?.takeIf { it.isNotBlank() }
+            ?: key
         _settingsList.value = _settingsList.value.map { item ->
             if (item.key == key) item.copy(value = newValue) else item
         }
@@ -235,22 +236,35 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val res = app.deviceClient.updateSetting(baseUrl, key, newValue)
             if (res.isSuccess) {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_setting_saved, listOf(key)))
+                withContext(Dispatchers.IO) {
+                    com.crosssend.app.data.settings.CrossPointReaderSettingsCache.save(
+                        app,
+                        com.crosssend.app.data.settings.CrossPointReaderSettingsCache.parseFromDeviceSettings(_settingsList.value)
+                    )
+                }
+                _uiEvents.send(UiMessage.Resource(R.string.dev_setting_saved, listOf(settingLabel)))
             } else {
-                _uiEvents.emit(
+                if (previousItem != null) {
+                    _settingsList.value = _settingsList.value.map { item ->
+                        if (item.key == key) previousItem else item
+                    }
+                }
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.dev_setting_save_error,
                         listOf(res.exceptionOrNull()?.message.orEmpty())
                     )
                 )
-                loadDeviceData()
             }
         }
     }
 
     fun loadDirectory(path: String = _currentDirectory.value) {
         if (!app.wifiManager.isConnected() || !isSafeSdCardPath(path)) return
-        viewModelScope.launch {
+        _currentDirectory.value = path
+        savedStateHandle["device_sd_dir"] = path
+        loadDirectoryJob?.cancel()
+        loadDirectoryJob = viewModelScope.launch {
             _isLoadingFiles.value = true
             _fileLoadError.value = null
             val result = withContext(Dispatchers.IO) {
@@ -259,7 +273,6 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
             if (result.isSuccess) {
                 _remoteFiles.value = result.getOrDefault(emptyList())
                     .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase(Locale.ROOT) }))
-                _currentDirectory.value = path
                 _fileLoadError.value = null
             } else {
                 _fileLoadError.value = result.exceptionOrNull()?.message
@@ -283,27 +296,31 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
                 app.webDavClient.ensureDirectoryExists(path)
             }
             if (success) {
+                val folderName = path.trimEnd('/').substringAfterLast('/').ifBlank { path }
+                _uiEvents.send(UiMessage.Resource(R.string.dev_sd_folder_created, listOf(folderName)))
                 loadDirectory(_currentDirectory.value)
+            } else {
+                _uiEvents.send(UiMessage.Resource(R.string.dev_sd_folder_create_failed))
             }
         }
     }
 
     fun uploadFileToCurrentDir(uri: Uri) {
         val targetDir = _currentDirectory.value
-        viewModelScope.launch {
+        app.applicationScope.launch(Dispatchers.IO) {
             _isUploadingFile.value = true
             try {
                 val result = uploadUriToSdCard(app, app, uri, targetDir)
                 result.onSuccess { (safeFileName, success) ->
                     if (success) {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_upload_success, listOf(safeFileName)))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_upload_success, listOf(safeFileName)))
                         loadDirectory(targetDir)
                     } else {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_upload_failed, listOf(safeFileName)))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_upload_failed, listOf(safeFileName)))
                     }
                 }.onFailure { e ->
                     if (e !is SecurityException) {
-                        _uiEvents.emit(
+                        _uiEvents.send(
                             UiMessage.Resource(
                                 R.string.dev_file_upload_error,
                                 listOf(e.message.orEmpty())
@@ -318,26 +335,28 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadRemoteItem(item: RemoteDavItem) {
-        viewModelScope.launch {
+        app.applicationScope.launch(Dispatchers.IO) {
             _isDownloadingFile.value = true
+            _downloadingFilePath.value = item.path
             val safeName = File(item.name).name.ifBlank { "download.bin" }
-            _uiEvents.emit(UiMessage.Resource(R.string.dev_file_downloading, listOf(safeName)))
+            _uiEvents.send(UiMessage.Resource(R.string.dev_file_downloading, listOf(safeName)))
             try {
                 when (val outcome = downloadItemFromSdCard(app, app, item)) {
                     is SdDownloadOutcome.Saved -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_download_saved, listOf(outcome.fileName)))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_download_saved, listOf(outcome.fileName)))
                     }
                     SdDownloadOutcome.SaveFailed -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_download_save_failed))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_download_save_failed))
                     }
                     is SdDownloadOutcome.DownloadFailed -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_download_failed, listOf(outcome.fileName)))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_download_failed, listOf(outcome.fileName)))
                     }
                     is SdDownloadOutcome.Error -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_file_download_error, listOf(outcome.message)))
+                        _uiEvents.send(UiMessage.Resource(R.string.dev_file_download_error, listOf(outcome.message)))
                     }
                 }
             } finally {
+                _downloadingFilePath.value = null
                 _isDownloadingFile.value = false
             }
         }
@@ -347,25 +366,29 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val success = deleteItemFromSdCard(app, item)
             if (success) {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_item_deleted, listOf(item.name)))
+                _uiEvents.send(UiMessage.Resource(R.string.dev_item_deleted, listOf(item.name)))
                 loadDirectory(_currentDirectory.value)
             } else {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_delete_failed))
+                _uiEvents.send(UiMessage.Resource(R.string.dev_delete_failed))
             }
         }
     }
 
     fun uploadSleepScreen(uri: Uri) {
-        _uiEvents.tryEmit(UiMessage.Resource(R.string.main_toast_preparing_sleepscreen))
+        _uiEvents.trySend(UiMessage.Resource(R.string.main_toast_preparing_sleepscreen))
         app.applicationScope.launch {
             try {
                 val doc = app.documentProcessor.processSleepScreenUri(uri)
                 if (doc != null) {
-                    _uiEvents.emit(UiMessage.Resource(R.string.main_snackbar_sleepscreen_transferred))
+                    if (doc.syncStatus == SyncStatus.SYNCED) {
+                        _uiEvents.send(UiMessage.Resource(R.string.main_snackbar_sleepscreen_transferred))
+                    } else {
+                        _uiEvents.send(UiMessage.Resource(R.string.share_queued_for_later))
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.main_snackbar_sleepscreen_error,
                         listOf(e.localizedMessage ?: "")
@@ -375,7 +398,19 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun extractSafeFontFileName(uri: Uri): String? {
+    fun resolveSafeFontFileName(uri: Uri, onResult: (String?) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = extractSafeFontFileNameInternal(uri)
+            withContext(Dispatchers.Main) {
+                onResult(resolved)
+            }
+        }
+    }
+
+    @Deprecated("Use resolveSafeFontFileName for off-main-thread resolution")
+    fun extractSafeFontFileName(uri: Uri): String? = extractSafeFontFileNameInternal(uri)
+
+    private fun extractSafeFontFileNameInternal(uri: Uri): String? {
         if (!DocumentProcessor.isSafeSharedUri(app, uri)) return null
         var fontFileName = "font_${System.currentTimeMillis()}.ttf"
         app.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -395,7 +430,7 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
             lower.endsWith(".otf") ||
             lower.endsWith(".ttc")
         if (!valid) {
-            _uiEvents.tryEmit(UiMessage.Resource(R.string.dev_font_invalid_format))
+            _uiEvents.trySend(UiMessage.Resource(R.string.dev_font_invalid_format))
             return null
         }
         return safeFontName
@@ -404,44 +439,43 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
     fun uploadFont(uri: Uri, fileName: String, familyName: String) {
         if (!DocumentProcessor.isSafeSharedUri(app, uri)) return
         val baseUrl = _currentBaseUrl.value
-        viewModelScope.launch {
+        app.applicationScope.launch(Dispatchers.IO) {
             _isUploadingFont.value = true
             try {
                 val safeFontName = File(fileName).name.ifBlank { "font_${System.currentTimeMillis()}.ttf" }
                 val fontExt = safeFontName.substringAfterLast('.', "ttf").takeIf { it.isNotBlank() } ?: "ttf"
                 val tempFile = ensureInsideDirectory(app.cacheDir, File.createTempFile("font_", ".$fontExt", app.cacheDir))
                 val res = try {
-                    withContext(Dispatchers.IO) {
-                        val inputStream = app.contentResolver.openInputStream(uri)
-                            ?: throw IOException("Cannot open selected font")
-                        inputStream.use { input ->
-                            tempFile.outputStream().use { output ->
-                                val buffer = ByteArray(16 * 1024)
-                                var totalRead = 0L
-                                var read: Int
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    totalRead += read
-                                    if (totalRead > MAX_FONT_UPLOAD_BYTES) {
-                                        throw IOException("Font file exceeds 30 MB limit")
-                                    }
-                                    output.write(buffer, 0, read)
+                    val inputStream = app.contentResolver.openInputStream(uri)
+                        ?: throw IOException(app.resources.getString(R.string.dev_font_error_open))
+                    inputStream.use { input ->
+                        tempFile.outputStream().use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            var totalRead = 0L
+                            var read: Int
+                            while (input.read(buffer).also { read = it } != -1) {
+                                totalRead += read
+                                if (totalRead > MAX_FONT_UPLOAD_BYTES) {
+                                    throw IOException(app.resources.getString(R.string.dev_font_error_too_large))
                                 }
+                                output.write(buffer, 0, read)
                             }
                         }
                     }
-                    app.deviceClient.uploadFont(baseUrl, familyName, tempFile)
+                    app.deviceClient.uploadFont(baseUrl, familyName, tempFile, safeFontName)
                 } finally {
                     tempFile.delete()
                 }
                 if (res.isSuccess) {
-                    _uiEvents.emit(
+                    _uiEvents.send(
                         UiMessage.Resource(
                             R.string.dev_font_upload_success,
                             listOf(familyName.ifBlank { safeFontName })
                         )
                     )
+                    loadDeviceData()
                 } else {
-                    _uiEvents.emit(
+                    _uiEvents.send(
                         UiMessage.Resource(
                             R.string.dev_font_upload_failed,
                             listOf(res.exceptionOrNull()?.message.orEmpty())
@@ -450,7 +484,7 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.dev_font_upload_failed,
                         listOf(e.message.orEmpty())
@@ -462,310 +496,21 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun loadSdPlugins() {
-        if (!app.wifiManager.isConnected()) return
-        val baseUrl = _currentBaseUrl.value
-        viewModelScope.launch {
-            _isLoadingPlugins.value = true
-            val plugins = mutableListOf<SdPluginInfo>()
-            try {
-                val searchDirs = listOf("/.crosspoint/plugins", "/plugins", "/.plugins")
-                val (apiPlugins, dirListings) = coroutineScope {
-                    val apiDeferred = async(Dispatchers.IO) {
-                        app.deviceClient.fetchPlugins(baseUrl).getOrDefault(emptyList())
-                    }
-                    val dirDeferreds = searchDirs.map { searchDir ->
-                        async(Dispatchers.IO) {
-                            searchDir to app.webDavClient.listDirectory(searchDir)
-                        }
-                    }
-                    apiDeferred.await() to dirDeferreds.awaitAll()
-                }
-
-                val processedNames = mutableSetOf<String>()
-                val uniquePluginTargets = mutableListOf<Pair<String, String>>()
-                for ((searchDir, rootItems) in dirListings) {
-                    for (item in rootItems) {
-                        if (item.isDirectory && processedNames.add(item.name)) {
-                            uniquePluginTargets.add(searchDir to item.name)
-                        }
-                    }
-                }
-
-                val loadedPlugins = coroutineScope {
-                    uniquePluginTargets.map { (searchDir, folderName) ->
-                        async(Dispatchers.IO) {
-                            val manifestDeferred = async {
-                                app.webDavClient.readTextFile("$searchDir/$folderName/manifest.json")
-                            }
-                            val deviceDeferred = async {
-                                app.webDavClient.readTextFile("$searchDir/$folderName/device.json")
-                            }
-                            val pluginJsDeferred = async {
-                                app.webDavClient.readTextFile("$searchDir/$folderName/plugin.js")
-                            }
-
-                            val manifestStr = manifestDeferred.await()
-                            val deviceStr = deviceDeferred.await()
-
-                            var configFile: String? = null
-                            if (!deviceStr.isNullOrBlank()) {
-                                try {
-                                    val devJson = JSONObject(deviceStr)
-                                    if (devJson.has("config") && devJson.getJSONObject("config").has("file")) {
-                                        configFile = devJson.getJSONObject("config").getString("file")
-                                    } else if (devJson.has("token") && devJson.getJSONObject("token").has("file")) {
-                                        configFile = devJson.getJSONObject("token").getString("file")
-                                    }
-                                } catch (_: Exception) {}
-                            }
-                            configFile = configFile
-                                ?.let { WebDavClient.sanitizeRemotePath(it) }
-                                ?.takeIf { isAllowedPluginConfigPath(folderName, searchDir, it) }
-                            if (configFile == null) {
-                                configFile = when {
-                                    folderName.equals("webdav", true) -> "/.crosspoint/webdav.json"
-                                    folderName.equals("wallabag", true) -> "/.crosspoint/wallabag.json"
-                                    folderName.equals("bookfusion", true) -> "/.crosspoint/bookfusion.json"
-                                    folderName.equals("monthwallpaper", true) ||
-                                        folderName.equals("month-wallpaper", true) -> "/.crosspoint/month-wallpaper.json"
-                                    else -> null
-                                }
-                            }
-
-                            val configStr = if (configFile != null) {
-                                app.webDavClient.readTextFile(configFile)
-                            } else {
-                                app.webDavClient.readTextFile("$searchDir/$folderName/config.json")
-                            }
-                            val pluginJsStr = pluginJsDeferred.await()
-
-                            val apiMatch = apiPlugins.firstOrNull { it.name.equals(folderName, true) }
-                            var name = apiMatch?.title ?: folderName.replace('_', ' ').replace('-', ' ')
-                                .replaceFirstChar { it.uppercase() }
-                            var version = "1.0.0"
-                            var description = if (apiMatch != null) {
-                                app.resources.getString(R.string.dev_plugin_mount, apiMatch.mount)
-                            } else {
-                                app.resources.getString(R.string.dev_plugin_default_description)
-                            }
-                            var author = ""
-                            var isEnabled = !folderName.endsWith(".disabled", true)
-
-                            if (!manifestStr.isNullOrBlank()) {
-                                try {
-                                    val json = JSONObject(manifestStr)
-                                    name = json.optString("title", json.optString("name", name))
-                                    version = json.optString("version", version)
-                                    description = json.optString("description", description)
-                                    author = json.optString("author", author)
-                                    if (json.has("enabled")) {
-                                        isEnabled = json.optBoolean("enabled", isEnabled)
-                                    }
-                                } catch (_: Exception) {}
-                            }
-
-                            val (hasDeclaredPermissions, permissions) = parseManifestPermissions(manifestStr)
-
-                            SdPluginInfo(
-                                id = folderName,
-                                folderName = folderName,
-                                parentDir = searchDir,
-                                configFile = configFile,
-                                name = name,
-                                version = version,
-                                description = description,
-                                author = author,
-                                isEnabled = isEnabled,
-                                configJson = configStr,
-                                pluginJs = pluginJsStr,
-                                deviceJson = deviceStr,
-                                manifestJson = manifestStr,
-                                permissions = permissions,
-                                hasDeclaredPermissions = hasDeclaredPermissions
-                            )
-                        }
-                    }.awaitAll()
-                }
-                plugins.addAll(loadedPlugins)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Ignore if plugin folder does not exist yet
-            }
-            _sdPlugins.value = plugins
-            _isLoadingPlugins.value = false
+    fun openDeviceWebUi(path: String = "") {
+        val base = _currentBaseUrl.value.trimEnd('/')
+        val cleanPath = path.trim()
+        val url = if (cleanPath.isEmpty() || cleanPath == "/") {
+            base
+        } else {
+            "$base/${cleanPath.trimStart('/')}"
         }
-    }
-
-    fun initPluginsDirectory() {
-        viewModelScope.launch {
-            val success = withContext(Dispatchers.IO) {
-                app.webDavClient.ensureDirectoryExists("/plugins")
-            }
-            if (success) {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_plugins_folder_ready))
-                loadSdPlugins()
-            } else {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_plugins_folder_create_failed))
-            }
-        }
-    }
-
-    fun togglePlugin(plugin: SdPluginInfo, enabled: Boolean) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val manifestPath = "${plugin.parentDir}/${plugin.folderName}/manifest.json"
-                val existingManifest = app.webDavClient.readTextFile(manifestPath)
-                val json = if (!existingManifest.isNullOrBlank()) {
-                    try { JSONObject(existingManifest) } catch (_: Exception) { JSONObject() }
-                } else {
-                    JSONObject().apply {
-                        put("id", plugin.id)
-                        put("name", plugin.name)
-                        put("version", plugin.version)
-                        put("description", plugin.description)
-                    }
-                }
-                json.put("enabled", enabled)
-                app.webDavClient.writeTextFile(manifestPath, json.toString(2))
-            }
-            val statusStr = app.resources.getString(
-                if (enabled) R.string.dev_plugin_enabled else R.string.dev_plugin_disabled
-            )
-            _uiEvents.emit(
-                UiMessage.Resource(
-                    R.string.dev_plugin_status_toggled,
-                    listOf(plugin.name, statusStr)
-                )
-            )
-            loadSdPlugins()
-        }
-    }
-
-    fun openPluginConfig(plugin: SdPluginInfo) {
-        viewModelScope.launch {
-            var enriched = plugin
-            if (enriched.pluginJs.isNullOrBlank() || enriched.configJson == null) {
-                val pJs = withContext(Dispatchers.IO) {
-                    app.webDavClient.readTextFile("${enriched.parentDir}/${enriched.folderName}/plugin.js")
-                }
-                val cfgFile = enriched.configFile
-                val cfg = withContext(Dispatchers.IO) {
-                    if (cfgFile != null) {
-                        app.webDavClient.readTextFile(cfgFile)
-                    } else {
-                        app.webDavClient.readTextFile("${enriched.parentDir}/${enriched.folderName}/config.json")
-                    }
-                }
-                enriched = enriched.copy(
-                    pluginJs = if (!pJs.isNullOrBlank()) pJs else enriched.pluginJs,
-                    configJson = cfg ?: enriched.configJson
-                )
-            }
-            _pluginToConfigure.value = enriched
-        }
-    }
-
-    fun closePluginConfig() {
-        _pluginToConfigure.value = null
-    }
-
-    fun savePluginConfig(plugin: SdPluginInfo, newConfigJson: String) {
-        viewModelScope.launch {
-            val configPath = plugin.configFile ?: "${plugin.parentDir}/${plugin.folderName}/config.json"
-            val ok = withContext(Dispatchers.IO) {
-                app.webDavClient.writeTextFile(configPath, newConfigJson)
-            }
-            if (ok) {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_settings_saved))
-                _pluginToConfigure.value = plugin.copy(configJson = newConfigJson)
-                loadSdPlugins()
-            } else {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_settings_save_failed))
-            }
-        }
-    }
-
-    fun loadPluginCatalog() {
-        viewModelScope.launch {
-            _isLoadingCatalog.value = true
-            try {
-                _catalogPlugins.value = fetchPluginCatalog(
-                    app = app,
-                    protectedContentDescription = app.resources.getString(R.string.dev_plugin_protected_content_desc)
-                )
-            } finally {
-                _isLoadingCatalog.value = false
-            }
-        }
-    }
-
-    fun installCatalogPlugin(plugin: CatalogPlugin) {
-        viewModelScope.launch {
-            val safePluginName = plugin.name.trim()
-            val existingParentDir = _sdPlugins.value.firstOrNull {
-                it.folderName.equals(safePluginName, ignoreCase = true)
-            }?.parentDir
-            _installingPluginName.value = safePluginName
-            try {
-                when (val outcome = installCatalogPluginToDevice(app, app.resources, plugin, existingParentDir)) {
-                    PluginInstallOutcome.Success -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_plugin_installed_success, listOf(plugin.title)))
-                        loadSdPlugins()
-                    }
-                    PluginInstallOutcome.InvalidPluginName -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_invalid_plugin_name))
-                    }
-                    PluginInstallOutcome.UnsafeUrl -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_plugin_unsafe_url))
-                    }
-                    PluginInstallOutcome.UploadFailed -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_plugin_install_failed, listOf(plugin.title)))
-                    }
-                    is PluginInstallOutcome.Error -> {
-                        _uiEvents.emit(UiMessage.Resource(R.string.dev_plugin_install_error, listOf(outcome.message)))
-                    }
-                }
-            } finally {
-                _installingPluginName.value = null
-            }
-        }
-    }
-
-    fun uninstallPlugin(plugin: SdPluginInfo) {
-        val targetPath = "${plugin.parentDir.trimEnd('/')}/${plugin.folderName}"
-        if (!isSafeSdCardPath(targetPath)) return
-        viewModelScope.launch {
-            val success = withContext(Dispatchers.IO) {
-                app.webDavClient.deleteFile(targetPath)
-            }
-            if (success) {
-                if (_pluginToConfigure.value?.folderName == plugin.folderName) {
-                    _pluginToConfigure.value = null
-                }
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_item_deleted, listOf(plugin.name)))
-                loadSdPlugins()
-            } else {
-                _uiEvents.emit(UiMessage.Resource(R.string.dev_delete_failed))
-            }
-        }
-    }
-
-    fun setPluginStoreSearchQuery(query: String) {
-        _pluginStoreSearchQuery.value = query
-    }
-
-    fun setPluginStoreSelectedFilter(filter: Int) {
-        _pluginStoreSelectedFilter.value = filter
-    }
-
-    fun openDeviceWebUi() {
-        _deviceWebUiUrl.value = _currentBaseUrl.value
+        _deviceWebUiUrl.value = url
+        savedStateHandle["device_web_ui_url"] = url
     }
 
     fun closeDeviceWebUi() {
         _deviceWebUiUrl.value = null
+        savedStateHandle["device_web_ui_url"] = null
     }
 
     private fun persistDetectedModelIfSpecific(status: CrossPointStatus?) {

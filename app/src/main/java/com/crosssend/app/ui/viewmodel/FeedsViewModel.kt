@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.R
@@ -14,17 +15,16 @@ import com.crosssend.app.data.local.FeedEntity
 import com.crosssend.app.sync.RssSyncWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jsoup.nodes.Entities
@@ -35,7 +35,10 @@ import java.util.Locale
  * ViewModel for RSS/Atom feed subscriptions, cached feed articles, article preview,
  * pagination, and converting feed entries into EPUB or XTCH documents for CrossPoint.
  */
-class FeedsViewModel(application: Application) : AndroidViewModel(application) {
+class FeedsViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(application) {
 
     private val app: CrossSendApp
         get() = getApplication()
@@ -48,21 +51,12 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     val allCachedArticles: StateFlow<List<FeedArticleEntity>> = feedDao.getAllFeedArticlesFlow()
-        .map { list ->
-            list.distinctBy { it.id }
-                .sortedWith(
-                    compareByDescending<FeedArticleEntity> {
-                        if (it.publishedTimestamp > 0L) it.publishedTimestamp else it.fetchedAt
-                    }.thenByDescending { it.id }
-                )
-        }
-        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     private val _selectedFeed = MutableStateFlow<FeedEntity?>(null)
     val selectedFeed: StateFlow<FeedEntity?> = _selectedFeed.asStateFlow()
 
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchQuery = MutableStateFlow(savedStateHandle.get<String>("feeds_search_query") ?: "")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _isGridView = MutableStateFlow(prefs.getBoolean(KEY_FEEDS_IS_GRID_VIEW, false))
@@ -92,21 +86,32 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
     private val _disabledAutoSyncFeedIds = MutableStateFlow(loadDisabledAutoSyncIds())
     val disabledAutoSyncFeedIds: StateFlow<Set<Long>> = _disabledAutoSyncFeedIds.asStateFlow()
 
-    private val _uiEvents = MutableSharedFlow<UiMessage>(extraBufferCapacity = 16)
-    val uiEvents: SharedFlow<UiMessage> = _uiEvents.asSharedFlow()
+    private var hasOpenedThisSession = false
+    private val _previousLastOpenedAt = MutableStateFlow(0L)
+    val previousLastOpenedAt: StateFlow<Long> = _previousLastOpenedAt.asStateFlow()
 
-    val savedArticleUrls: StateFlow<Set<String>> = documentDao.getAllSourceUrls()
-        .map { urls -> urls.map { it.trim() }.filter { it.isNotEmpty() }.toSet() }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptySet())
+    private val _uiEvents = kotlinx.coroutines.channels.Channel<UiMessage>(kotlinx.coroutines.channels.Channel.BUFFERED)
+    val uiEvents: kotlinx.coroutines.flow.Flow<UiMessage> = _uiEvents.receiveAsFlow()
 
-    val savedNormalizedTitles: StateFlow<Set<String>> = documentDao.getAllTitles()
-        .map { titles ->
-            titles.map { it.trim().lowercase(Locale.ROOT) }
-                .filter { it.isNotEmpty() }
-                .toSet()
+    private val savedPairsFlow: StateFlow<Pair<Set<String>, Set<String>>> = documentDao.getSavedUrlAndTitlePairsFlow()
+        .map { pairs ->
+            val urls = HashSet<String>(pairs.size)
+            val titles = HashSet<String>(pairs.size)
+            for (p in pairs) {
+                p.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { urls.add(it) }
+                p.title.trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() }?.let { titles.add(it) }
+            }
+            (urls as Set<String>) to (titles as Set<String>)
         }
         .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptySet<String>() to emptySet())
+
+    val savedArticleUrls: StateFlow<Set<String>> = savedPairsFlow
+        .map { it.first }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptySet())
+
+    val savedNormalizedTitles: StateFlow<Set<String>> = savedPairsFlow
+        .map { it.second }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptySet())
 
     val articles: StateFlow<List<FeedArticleEntity>> = combine(
@@ -144,8 +149,23 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isAutoSyncEnabled(feedId: Long): Boolean = !_disabledAutoSyncFeedIds.value.contains(feedId)
 
+    fun onFeedsScreenOpened() {
+        if (hasOpenedThisSession) return
+        val prev = prefs.getLong(KEY_FEEDS_LAST_OPENED_AT, 0L)
+        _previousLastOpenedAt.value = prev
+        hasOpenedThisSession = true
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        if (hasOpenedThisSession) {
+            prefs.edit { putLong(KEY_FEEDS_LAST_OPENED_AT, System.currentTimeMillis()) }
+        }
+    }
+
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
+        savedStateHandle["feeds_search_query"] = query
     }
 
     fun toggleGridView() {
@@ -196,7 +216,7 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.feeds_toast_refresh_error,
                         listOf(e.message ?: "")
@@ -215,7 +235,7 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val rawUrl = url.trim()
         if (rawUrl.isBlank()) {
-            _uiEvents.tryEmit(UiMessage.Resource(R.string.feeds_toast_enter_url))
+            _uiEvents.trySend(UiMessage.Resource(R.string.feeds_toast_enter_url))
             return
         }
         val urlToFetch = if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
@@ -240,17 +260,23 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
                 val id = withContext(Dispatchers.IO) {
                     val insertedId = feedDao.insert(entity)
                     if (parsed.items.isNotEmpty()) {
-                        val entities = parsed.items.map { FeedArticleEntity.fromRssItem(insertedId, it) }
-                        feedDao.upsertAndPruneFeed(insertedId, entities, System.currentTimeMillis(), MAX_ARTICLES_PER_FEED)
+                        val now = System.currentTimeMillis()
+                        val entities = parsed.items.map { item ->
+                            val entity = FeedArticleEntity.fromRssItem(insertedId, item)
+                            val safeFetched = minOf(now, item.publishedDate?.time?.takeIf { it > 0L } ?: now)
+                            entity.copy(fetchedAt = safeFetched)
+                        }
+                        feedDao.upsertAndPruneFeed(insertedId, entities, now, MAX_ARTICLES_PER_FEED)
                     }
                     insertedId
                 }
                 val created = entity.copy(id = id)
-                _uiEvents.emit(UiMessage.Resource(R.string.feeds_toast_subscribed_success, listOf(finalTitle)))
+                com.crosssend.app.sync.RssSyncWorker.schedulePeriodicSync(app)
+                _uiEvents.send(UiMessage.Resource(R.string.feeds_toast_subscribed_success, listOf(finalTitle)))
                 onSuccess?.invoke(created)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.feeds_toast_fetch_error,
                         listOf(e.message ?: "")
@@ -268,8 +294,12 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                feedDao.deleteArticlesForFeed(feed.id)
-                feedDao.delete(feed)
+                feedDao.deleteFeedWithArticles(feed)
+                val remaining = feedDao.getAllFeedsList()
+                val disabled = _disabledAutoSyncFeedIds.value
+                if (remaining.none { it.id !in disabled }) {
+                    com.crosssend.app.sync.RssSyncWorker.cancelPeriodicSync(app)
+                }
             }
         }
     }
@@ -281,6 +311,14 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit {
             putStringSet(KEY_FEEDS_DISABLED_AUTO_SYNC_IDS, next.map { it.toString() }.toSet())
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            val allFeeds = feedDao.getAllFeedsList()
+            if (allFeeds.any { it.id !in next }) {
+                com.crosssend.app.sync.RssSyncWorker.schedulePeriodicSync(app)
+            } else {
+                com.crosssend.app.sync.RssSyncWorker.cancelPeriodicSync(app)
+            }
+        }
     }
 
     fun loadMoreArticles(feed: FeedEntity) {
@@ -288,7 +326,7 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
         val nextPage = (_feedPageByFeedId.value[feed.id] ?: 1) + 1
 
         viewModelScope.launch {
-            _loadingMoreFeedIds.value = _loadingMoreFeedIds.value + feed.id
+            _loadingMoreFeedIds.update { it + feed.id }
             try {
                 val olderFeed = withContext(Dispatchers.IO) {
                     app.rssFeedParser.fetchFeedPage(
@@ -299,17 +337,20 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 if (olderFeed.items.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
                     val entities = olderFeed.items.map { item ->
-                        FeedArticleEntity.fromRssItem(feed.id, item)
+                        val entity = FeedArticleEntity.fromRssItem(feed.id, item)
+                        val safeFetched = minOf(now, item.publishedDate?.time?.takeIf { it > 0L } ?: 1L)
+                        entity.copy(fetchedAt = safeFetched)
                     }
                     withContext(Dispatchers.IO) {
                         feedDao.upsertAndPruneFeed(feed.id, entities, System.currentTimeMillis(), MAX_ARTICLES_PER_FEED)
                     }
-                    _feedPageByFeedId.value = _feedPageByFeedId.value + (feed.id to nextPage)
+                    _feedPageByFeedId.update { it + (feed.id to nextPage) }
                     if (!olderFeed.nextPageUrl.isNullOrBlank()) {
-                        _nextPageUrlByFeedId.value = _nextPageUrlByFeedId.value + (feed.id to olderFeed.nextPageUrl)
+                        _nextPageUrlByFeedId.update { it + (feed.id to olderFeed.nextPageUrl) }
                     }
-                    _uiEvents.emit(
+                    _uiEvents.send(
                         UiMessage.Plural(
                             R.plurals.feeds_toast_older_loaded,
                             olderFeed.items.size,
@@ -317,18 +358,18 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 } else {
-                    _uiEvents.emit(UiMessage.Resource(R.string.feeds_toast_no_more_older))
+                    _uiEvents.send(UiMessage.Resource(R.string.feeds_toast_no_more_older))
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.feeds_toast_load_older_error,
                         listOf(e.message ?: "")
                     )
                 )
             } finally {
-                _loadingMoreFeedIds.value = _loadingMoreFeedIds.value - feed.id
+                _loadingMoreFeedIds.update { it - feed.id }
             }
         }
     }
@@ -354,12 +395,15 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
     fun sendArticleToReader(article: FeedArticleEntity, useOriginalLayout: Boolean = false) {
         val feedTitle = feeds.value.firstOrNull { it.id == article.feedId }?.title
             ?: app.resources.getString(R.string.feeds_default_feed_title)
-        _savingArticleLinks.value = _savingArticleLinks.value + article.link
+        _savingArticleLinks.update { it + article.link }
 
         app.applicationScope.launch {
             try {
                 if (useOriginalLayout) {
-                    val targetUrl = DocumentProcessor.normalizeExternalHttpsUrl(article.link)
+                    val targetUrl = DocumentProcessor.normalizeExternalHttpsUrl(
+                        article.link,
+                        stripTracking = app.settingsRepository.settings.value.stripTrackingParams
+                    )
                     if (EInkImageOptimizer.isSafeHttpsExternalUrl(targetUrl)) {
                         app.documentProcessor.processWebUrlOriginalLayout(
                             url = targetUrl,
@@ -381,14 +425,14 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
                 app.documentProcessor.processRssItem(fullArticle.toRssItem(), feedTitle)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.feeds_toast_save_error,
                         listOf(e.message ?: "")
                     )
                 )
             } finally {
-                _savingArticleLinks.value = _savingArticleLinks.value - article.link
+                _savingArticleLinks.update { it - article.link }
             }
         }
     }
@@ -413,6 +457,7 @@ class FeedsViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREFS_NAME = "crosssend_prefs"
         private const val KEY_FEEDS_IS_GRID_VIEW = "feeds_is_grid_view"
         private const val KEY_FEEDS_DISABLED_AUTO_SYNC_IDS = "feeds_disabled_auto_sync_ids"
+        private const val KEY_FEEDS_LAST_OPENED_AT = "feeds_last_opened_at"
         private const val STALE_THRESHOLD_MS = 10L * 60 * 1000L
         private const val MAX_ARTICLES_PER_FEED = 90
         private const val STOP_TIMEOUT_MS = 5_000L

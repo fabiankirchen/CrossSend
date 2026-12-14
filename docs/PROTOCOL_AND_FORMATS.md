@@ -16,7 +16,7 @@ CrossPoint readers operate in two Wi-Fi modes:
 ### 1.1 Candidate mDNS Hostnames
 
 When probing on LAN, CrossSend checks `/api/status` on:
-`crosspoint.local`, `picco.local`, `crossink.local`, `papyrix.local`, `crossmux.local`, `inx.local`, `snapix.local`, `crossplay.local`, `xteink.local`, `boox.local`, `eegoread.local`, `murphy.local`.
+`crosspoint.local`, `picco.local`, `crossink.local`, `papyrix.local`, `crossmux.local`, `inx.local`, `snapix.local`, `crossplay.local`, `xteink.local`, `boox.local`, `eegoread.local`, `murphy.local`, `onepage.local`, `metalio.local`, `m5paper.local`, `reterminal.local`.
 
 ### 1.2 UDP Broadcast Discovery (Port `8134`)
 
@@ -40,6 +40,9 @@ If `/api/status` does not return explicit `width`/`height` fields, fall back to 
 | `X3` | Xteink X3 | 528 | 792 | 3.7" |
 | `EEGOREAD_A4` | EEGOREAD A4 / A4 Lite | 552 | 768 | 3.98" |
 | `RETERMINAL` | Seeed reTerminal Sticky / Metalio E-Ink 4 | 480 | 800 | 3.97" |
+| `METALIO_4_PLUS` | Metalio E-Ink 4 Plus | 684 | 1216 | 4.9" |
+| `ONEPAGE` | OnePage Reader | 480 | 800 | 4.0" |
+| `PAPERMONO` | M5Stack PaperMono | 480 | 800 | 4.26" |
 | `M5PAPER` | M5Stack M5Paper / M5PaperS3 | 540 | 960 | 4.7" |
 | `MURPHY_M4` | Murphy M4 | 480 | 800 | 4.0" |
 
@@ -53,10 +56,11 @@ All endpoints run over cleartext `http://` (or `ws://`) on the local CrossPoint 
 
 | Endpoint | Method | Request / Response Format |
 | :--- | :--- | :--- |
-| `/api/status` | `GET` | Returns JSON: `version`/`firmware`, `firmwareFamily`/`family`/`fork`, `device`/`board`/`model`/`hostname`, `width`/`screenWidth`/`screen_width`, `height`/`screenHeight`/`screen_height`, `ip`, `mode`/`wifi_mode`, `rssi`, `freeHeap`/`free_heap`, `battery`, `uptime`, `hardwareMac`, `pluginApi`/`plugin_api`, `pluginCapabilities` (array), `vectorFonts`/`vector_fonts` (bool). |
+| `/api/status` | `GET` | Returns JSON: `version`/`firmware`, `firmwareFamily`/`family`/`fork`, `device`/`board`/`model`/`hostname`, `width`/`screenWidth`/`screen_width`, `height`/`screenHeight`/`screen_height`, `ip`, `mode`/`wifi_mode`, `rssi`, `freeHeap`/`free_heap`, `battery`, `uptime`, `hardwareMac`, `pluginApi`/`plugin_api`, `pluginCapabilities` (array), `vectorFonts`/`vector_fonts` (bool), `embeddedFonts`/`embedded_fonts` (bool). |
 | `/api/settings` | `GET` | Returns JSON array/object of setting descriptors (`key`, `name`, `category`, `type` in `toggle\|enum\|value\|string\|bool\|int`, `value`, `options`, `min`, `max`, `step`). |
 | `/api/settings` | `POST` | JSON body `{ "<key>": <value> }` (`application/json`). |
 | `/api/plugins` | `GET` | Returns installed SD plugins (`name`, `title`, `mount`). |
+| `/api/fonts` | `GET` | Returns installed font families (`supported`, `vectorFonts`, `maxFamilies`, `families`). |
 | `/api/fonts/upload` | `POST` | `multipart/form-data` with fields `family` (string) and `file` (`.cpfont`, `.ttf`, `.otf`, `.ttc`). |
 | `/api/crypto` | `POST` | JSON payload (max 64 KB UTF-8); returns JSON result. |
 | `/api/plugin-jobs` | `GET` | Returns JSON array of queued/active plugin jobs. |
@@ -158,16 +162,10 @@ All multi-byte integers are **Little-Endian**. Reference implementation: [XtcBui
 
 ---
 
-## 5. Plugin WebView JS Bridge (`window.CrossPoint`)
+## 5. Device Web UI Sandbox (`DeviceWebUiSubpage`)
 
-Hosted plugin UIs communicate with the native app via `window.CrossPoint` (`ScopedPluginJsBridge` in [CrossPointDeviceSettingsScreen.kt](../app/src/main/java/com/crosssend/app/ui/screens/CrossPointDeviceSettingsScreen.kt)):
+CrossPoint 2.0/2.1+ serves its built-in web UI and `/plugins` hub directly from the reader's local HTTP server (`DeviceWebUiSubpage` in [DevicePluginSandbox.kt](../app/src/main/java/com/crosssend/app/ui/screens/DevicePluginSandbox.kt)). CrossSend isolates this WebView without any native `@JavascriptInterface`:
 
-| Method | Signature | Behavior & Security Constraints |
-| :--- | :--- | :--- |
-| `readFile` | `(path: string) -> string` | Reads UTF-8 file scoped strictly inside the active plugin's SD folder. |
-| `writeFile` | `(path: string, rawData: string) -> bool` | Writes UTF-8 text (max 5 MB) scoped to the active plugin folder. |
-| `writeFileEncoded` / `writeFileWithEncoding` | `(path: string, data: string, isBase64: bool) -> bool` | Decodes Base64 when `isBase64 == true` (max 7 MB encoded / 5 MB decoded). |
-| `relay` | `(method, url, headersJson, body) -> string (JSON)` | Proxies HTTP requests: allows `http://` **only** to the verified CrossPoint device host; external URLs require `https://` + SSRF-safe DNS. Response capped at 10 MB. |
-| `fetchToSd` | `(url, dest, headersJson) -> string (JSON)` | Downloads a resource (max 10 MB, same URL policy as `relay`) and writes it directly to `dest` inside the plugin folder. |
-| `crypto` | `(requestJson: string) -> string (JSON)` | Forwards to `/api/crypto`; requires declared `"crypto"` permission in plugin manifest or explicit user consent. |
-| `enqueueJob` | `(pluginName, action, argsJson) -> string (JSON)` | Forwards to `/api/plugin-jobs`; rejects cross-plugin `pluginName != activePlugin.folderName` with HTTP 403. |
+- `shouldOverrideUrlLoading` and `shouldInterceptRequest` strictly pin all HTTP/HTTPS navigations and subresources to the verified local CrossPoint reader origin.
+- HTML responses receive a strict `Content-Security-Policy` header (`connect-src 'self' ws://<host>:81 wss://<host>:81; frame-ancestors 'none'`) to block external WebSocket/WebRTC exfiltration.
+- File access, content access, geolocation, and mixed content are disabled; responses are capped at 10 MB.

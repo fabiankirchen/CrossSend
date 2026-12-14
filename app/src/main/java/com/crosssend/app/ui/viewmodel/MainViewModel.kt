@@ -5,7 +5,9 @@ import android.content.Context
 import android.net.Uri
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.R
 import com.crosssend.app.WebArticleLoginRequest
@@ -17,18 +19,15 @@ import com.crosssend.app.data.model.RenderMode
 import com.crosssend.app.data.model.SyncResult
 import com.crosssend.app.data.model.SyncStatus
 import com.crosssend.app.network.WifiConnectionState
-import com.crosssend.app.sync.SyncUploadWorker
 import com.crosssend.app.util.DateUtils
 import com.crosssend.app.util.DocumentPreviewReader
 import com.crosssend.app.util.EpubCoverLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
@@ -46,6 +45,7 @@ enum class MainDocFilter {
 }
 
 enum class DocumentSortOrder {
+    RECENTLY_ADDED,
     NEWEST,
     OLDEST,
     TITLE
@@ -55,7 +55,10 @@ enum class DocumentSortOrder {
  * ViewModel for the main active document library stream, handling filtering, sorting,
  * selection mode, document creation/import, deletions, and reader synchronization.
  */
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(application) {
 
     private val app: CrossSendApp
         get() = getApplication()
@@ -64,6 +67,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val documentDao = app.database.documentDao()
 
     val connectionState: StateFlow<WifiConnectionState> = app.wifiManager.connectionState
+    val pendingDiscoveredReader: StateFlow<com.crosssend.app.network.DiscoveredReaderCandidate?> =
+        app.wifiManager.pendingDiscoveredReader
     val isSyncing: StateFlow<Boolean> = app.syncManager.isSyncing
     val syncStatusText: StateFlow<String> = app.syncManager.syncStatusText
     val uploadProgressByDocId: StateFlow<Map<Long, Float>> = app.syncManager.uploadProgressByDocId
@@ -74,13 +79,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val failedCount: StateFlow<Int> = documentDao.getFailedCountFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
 
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchQuery = MutableStateFlow(savedStateHandle.get<String>("main_search_query") ?: "")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _selectedFilter = MutableStateFlow(MainDocFilter.ALL)
+    private val _selectedFilter = MutableStateFlow(
+        savedStateHandle.get<String>("main_selected_filter")
+            ?.let { raw -> runCatching { MainDocFilter.valueOf(raw) }.getOrNull() }
+            ?: MainDocFilter.ALL
+    )
     val selectedFilter: StateFlow<MainDocFilter> = _selectedFilter.asStateFlow()
 
-    private val _sortOrder = MutableStateFlow(DocumentSortOrder.NEWEST)
+    private val _sortOrder = MutableStateFlow(
+        prefs.getString(KEY_MAIN_SORT_ORDER, null)
+            ?.let { raw -> runCatching { DocumentSortOrder.valueOf(raw) }.getOrNull() }
+            ?: DocumentSortOrder.NEWEST
+    )
     val sortOrder: StateFlow<DocumentSortOrder> = _sortOrder.asStateFlow()
 
     private val _isGridView = MutableStateFlow(prefs.getBoolean(KEY_MAIN_IS_GRID_VIEW, true))
@@ -92,8 +105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedIds: StateFlow<Set<Long>> = _selectedIds.asStateFlow()
 
-    private val _uiEvents = MutableSharedFlow<UiMessage>(extraBufferCapacity = 16)
-    val uiEvents: SharedFlow<UiMessage> = _uiEvents.asSharedFlow()
+    private val _uiEvents = kotlinx.coroutines.channels.Channel<UiMessage>(kotlinx.coroutines.channels.Channel.BUFFERED)
+    val uiEvents: kotlinx.coroutines.flow.Flow<UiMessage> = _uiEvents.receiveAsFlow()
 
     val documents: StateFlow<List<DocumentEntity>> = combine(
         documentDao.getAllVisibleDocuments(),
@@ -108,7 +121,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 MainDocFilter.ARTICLES -> doc.type == DocumentType.ARTICLE
                 MainDocFilter.BOOKS -> doc.type == DocumentType.BOOK
                 MainDocFilter.UNSENT -> doc.syncStatus == SyncStatus.PENDING_UPLOAD ||
-                    doc.syncStatus == SyncStatus.FAILED
+                    doc.syncStatus == SyncStatus.FAILED ||
+                    doc.syncStatus == SyncStatus.PROCESSING
             }
             val matchesQuery = trimmedQuery.isBlank() ||
                 doc.title.contains(trimmedQuery, ignoreCase = true) ||
@@ -117,34 +131,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             matchesFilter && matchesQuery
         }
 
-        val comparator = when (sort) {
-            DocumentSortOrder.NEWEST -> compareByDescending<DocumentEntity> { effectiveTimestamp(it) }
-                .thenByDescending { it.fileName }
-            DocumentSortOrder.OLDEST -> compareBy<DocumentEntity> { effectiveTimestamp(it) }
-                .thenBy { it.fileName }
-            DocumentSortOrder.TITLE -> compareBy<DocumentEntity> { it.title.lowercase(Locale.ROOT) }
-                .thenByDescending { effectiveTimestamp(it) }
-        }
-        filtered.sortedWith(comparator)
+        sortDocuments(filtered, sort)
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
+        savedStateHandle["main_search_query"] = query
     }
 
     fun onFilterChange(filter: MainDocFilter) {
         _selectedFilter.value = filter
+        savedStateHandle["main_selected_filter"] = filter.name
     }
 
     fun onSortOrderChange(order: DocumentSortOrder) {
         _sortOrder.value = order
+        prefs.edit { putString(KEY_MAIN_SORT_ORDER, order.name) }
     }
 
     fun resetFilters() {
         _selectedFilter.value = MainDocFilter.ALL
         _searchQuery.value = ""
+        savedStateHandle["main_selected_filter"] = MainDocFilter.ALL.name
+        savedStateHandle["main_search_query"] = ""
     }
 
     fun toggleGridView() {
@@ -195,11 +206,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val hasSyncedDeletes = withContext(Dispatchers.IO) {
+                // Precompute missing excerpts outside the SQLite write transaction so ZIP/PDF I/O never holds DB locks
+                val docsSnapshot = documentDao.getByIds(idsToDelete)
+                val precomputedExcerpts = HashMap<Long, String>(docsSnapshot.size)
+                for (doc in docsSnapshot) {
+                    if (doc.excerpt == null && doc.localPath.isNotBlank() &&
+                        (doc.syncStatus == SyncStatus.SYNCED || doc.syncStatus == SyncStatus.PENDING_UPLOAD ||
+                            doc.syncStatus == SyncStatus.FAILED || doc.syncStatus == SyncStatus.PENDING_DELETE)
+                    ) {
+                        DocumentPreviewReader.readPreviewText(doc)?.take(300)?.let {
+                            precomputedExcerpts[doc.id] = it
+                        }
+                    }
+                }
                 var syncedDeletes = false
-                for (id in idsToDelete) {
-                    val doc = documentDao.getById(id) ?: continue
-                    if (deleteOrArchiveDocument(doc)) {
-                        syncedDeletes = true
+                app.database.withTransaction {
+                    val docs = documentDao.getByIds(idsToDelete)
+                    for (doc in docs) {
+                        val effectiveDoc = precomputedExcerpts[doc.id]?.let { doc.copy(excerpt = it) } ?: doc
+                        if (effectiveDoc !== doc) {
+                            documentDao.updateExcerptIfBlank(doc.id, effectiveDoc.excerpt!!)
+                        }
+                        if (deleteOrArchiveDocument(effectiveDoc)) {
+                            syncedDeletes = true
+                        }
                     }
                 }
                 syncedDeletes
@@ -212,7 +242,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resendDocument(doc: DocumentEntity) {
         val url = doc.sourceUrl?.trim()?.takeIf { it.isNotBlank() } ?: return
-        val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(url)
+        val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(
+            url,
+            stripTracking = app.settingsRepository.settings.value.stripTrackingParams
+        )
         if (!EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedUrl)) return
 
         app.applicationScope.launch {
@@ -224,16 +257,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     existingDoc = doc
                 )
             } else {
-                app.documentProcessor.processWebUrl(normalizedUrl, doc.title)
+                app.documentProcessor.processWebUrl(normalizedUrl, doc.title, existingDoc = doc)
             }
         }
-        _uiEvents.tryEmit(UiMessage.Resource(R.string.main_toast_resending_article))
+        _uiEvents.trySend(UiMessage.Resource(R.string.main_toast_resending_article))
     }
 
     fun addUrl(url: String, renderMode: RenderMode? = null) {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return
-        val normalized = DocumentProcessor.normalizeExternalHttpsUrl(trimmed)
+        val normalized = DocumentProcessor.normalizeExternalHttpsUrl(
+            trimmed,
+            stripTracking = app.settingsRepository.settings.value.stripTrackingParams
+        )
         app.applicationScope.launch {
             if (renderMode == RenderMode.ORIGINAL_LAYOUT) {
                 app.documentProcessor.processWebUrlOriginalLayout(normalized)
@@ -246,7 +282,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openUrlInBrowser(url: String) {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return
-        val normalized = DocumentProcessor.normalizeExternalHttpsUrl(trimmed)
+        val normalized = DocumentProcessor.normalizeExternalHttpsUrl(
+            trimmed,
+            stripTracking = app.settingsRepository.settings.value.stripTrackingParams
+        )
         app.pendingWebViewRequest.value = WebArticleLoginRequest(normalized)
     }
 
@@ -268,16 +307,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSleepScreen(uri: Uri) {
-        _uiEvents.tryEmit(UiMessage.Resource(R.string.main_toast_preparing_sleepscreen))
+        _uiEvents.trySend(UiMessage.Resource(R.string.main_toast_preparing_sleepscreen))
         app.applicationScope.launch {
             try {
                 val doc = app.documentProcessor.processSleepScreenUri(uri)
                 if (doc != null) {
-                    _uiEvents.emit(UiMessage.Resource(R.string.main_snackbar_sleepscreen_transferred))
+                    if (doc.syncStatus == SyncStatus.SYNCED) {
+                        _uiEvents.send(UiMessage.Resource(R.string.main_snackbar_sleepscreen_transferred))
+                    } else {
+                        _uiEvents.send(UiMessage.Resource(R.string.share_queued_for_later))
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _uiEvents.emit(
+                _uiEvents.send(
                     UiMessage.Resource(
                         R.string.main_snackbar_sleepscreen_error,
                         listOf(e.localizedMessage ?: "")
@@ -302,46 +345,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (val result = app.syncManager.performSync()) {
                 is SyncResult.Success -> {
                     if (result.uploadedCount > 0 || result.deletedCount > 0) {
-                        _uiEvents.emit(UiMessage.Resource(R.string.sync_status_completed))
+                        _uiEvents.send(UiMessage.Resource(R.string.sync_status_completed))
                     }
                 }
                 is SyncResult.Queued -> {
-                    _uiEvents.emit(UiMessage.Resource(R.string.main_sync_queued))
+                    _uiEvents.send(UiMessage.Resource(R.string.main_sync_queued))
                 }
                 is SyncResult.Error -> {
                     val msg = result.message.trim()
                     if (msg.isNotEmpty()) {
-                        _uiEvents.emit(UiMessage.Text(msg))
+                        _uiEvents.send(UiMessage.Text(msg))
                     } else {
-                        _uiEvents.emit(UiMessage.Resource(R.string.sync_error_unknown))
+                        _uiEvents.send(UiMessage.Resource(R.string.sync_error_unknown))
                     }
                 }
             }
         }
     }
 
+    fun trustDiscoveredReader(candidate: com.crosssend.app.network.DiscoveredReaderCandidate) {
+        app.wifiManager.trustAndConnectDiscoveredReader(candidate, app.webDavClient)
+    }
+
+    fun dismissDiscoveredReader() {
+        app.wifiManager.dismissDiscoveredReader()
+    }
+
     fun retryDocument(doc: DocumentEntity) {
-        app.applicationScope.launch {
+        app.applicationScope.launch(Dispatchers.IO) {
+            val hasLocalFile = doc.localPath.isNotBlank() && File(doc.localPath).exists()
+            if (!hasLocalFile && !doc.sourceUrl.isNullOrBlank()) {
+                resendDocument(doc)
+                return@launch
+            }
             documentDao.updateSyncStatus(doc.id, SyncStatus.PENDING_UPLOAD, null)
-            _uiEvents.emit(UiMessage.Resource(R.string.main_retry_queued))
+            _uiEvents.send(UiMessage.Resource(R.string.main_retry_queued))
             if (app.wifiManager.isConnected() || app.webDavClient.isReachable()) {
                 when (val result = app.syncManager.performSync()) {
                     is SyncResult.Error -> {
                         val msg = result.message.trim()
                         if (msg.isNotEmpty()) {
-                            _uiEvents.emit(UiMessage.Text(msg))
+                            _uiEvents.send(UiMessage.Text(msg))
                         }
                     }
                     else -> Unit
                 }
-            } else {
-                SyncUploadWorker.enqueue(app)
             }
         }
     }
 
     private suspend fun deleteOrArchiveDocument(doc: DocumentEntity): Boolean {
         return when (doc.syncStatus) {
+            SyncStatus.PROCESSING -> {
+                if (doc.localPath.isNotBlank()) {
+                    File(doc.localPath).delete()
+                }
+                documentDao.delete(doc)
+                EpubCoverLoader.deleteSidecarCoverForDocument(app, doc.fileName)
+                false
+            }
             SyncStatus.ARCHIVED -> {
                 documentDao.delete(doc)
                 EpubCoverLoader.deleteSidecarCoverForDocument(app, doc.fileName)
@@ -356,21 +418,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 true
             }
             SyncStatus.PENDING_UPLOAD, SyncStatus.FAILED, SyncStatus.PENDING_DELETE -> {
-                val excerpt = doc.excerpt ?: DocumentPreviewReader.readPreviewText(doc)?.take(300)
-                File(doc.localPath).delete()
-                documentDao.markArchived(doc.id, System.currentTimeMillis(), excerpt)
-                false
+                if (doc.localPath.isBlank()) {
+                    documentDao.delete(doc)
+                    false
+                } else {
+                    val excerpt = doc.excerpt ?: DocumentPreviewReader.readPreviewText(doc)?.take(300)
+                    File(doc.localPath).delete()
+                    documentDao.markArchived(doc.id, System.currentTimeMillis(), excerpt)
+                    false
+                }
             }
         }
-    }
-
-    private fun effectiveTimestamp(doc: DocumentEntity): Long {
-        return DateUtils.parseFilenameTimestamp(doc.fileName)?.time ?: doc.createdAt
     }
 
     companion object {
         private const val PREFS_NAME = "crosssend_prefs"
         private const val KEY_MAIN_IS_GRID_VIEW = "main_is_grid_view"
+        private const val KEY_MAIN_SORT_ORDER = "main_sort_order"
         private const val STOP_TIMEOUT_MS = 5_000L
+
+        internal fun effectiveTimestamp(doc: DocumentEntity): Long {
+            return DateUtils.parseFilenameTimestamp(doc.fileName)?.time ?: doc.createdAt
+        }
+
+        internal fun sortDocuments(docs: List<DocumentEntity>, sort: DocumentSortOrder): List<DocumentEntity> {
+            if (docs.size <= 1) return docs
+            return when (sort) {
+                DocumentSortOrder.RECENTLY_ADDED -> docs.sortedWith(
+                    compareByDescending<DocumentEntity> { it.addedAt }.thenByDescending { it.id }
+                )
+                DocumentSortOrder.NEWEST -> docs
+                    .map { it to effectiveTimestamp(it) }
+                    .sortedWith(
+                        compareByDescending<Pair<DocumentEntity, Long>> { it.second }
+                            .thenByDescending { it.first.fileName }
+                    )
+                    .map { it.first }
+                DocumentSortOrder.OLDEST -> docs
+                    .map { it to effectiveTimestamp(it) }
+                    .sortedWith(
+                        compareBy<Pair<DocumentEntity, Long>> { it.second }
+                            .thenBy { it.first.fileName }
+                    )
+                    .map { it.first }
+                DocumentSortOrder.TITLE -> docs
+                    .map { it to effectiveTimestamp(it) }
+                    .sortedWith(
+                        compareBy<Pair<DocumentEntity, Long>> { it.first.title.lowercase(Locale.ROOT) }
+                            .thenByDescending { it.second }
+                    )
+                    .map { it.first }
+            }
+        }
     }
 }

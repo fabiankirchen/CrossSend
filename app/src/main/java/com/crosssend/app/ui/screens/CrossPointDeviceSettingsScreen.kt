@@ -5,8 +5,13 @@
 
 package com.crosssend.app.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.webkit.WebView
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
@@ -27,19 +32,28 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -51,9 +65,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
@@ -62,8 +76,10 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -72,6 +88,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -83,6 +100,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
@@ -95,17 +113,27 @@ import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -118,6 +146,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.crosssend.app.R
+import com.crosssend.app.network.CrossPointFontsInfo
 import com.crosssend.app.network.CrossPointSettingItem
 import com.crosssend.app.network.CrossPointStatus
 import com.crosssend.app.network.RemoteDavItem
@@ -137,8 +166,7 @@ data class SettingOption(
 
 /**
  * Top-level device management screen for CrossPoint readers, hosting the SD card explorer,
- * reader hardware settings, SD plugin manager, plugin store, plugin configuration sandbox,
- * and local device Web UI.
+ * reader hardware settings, font upload, and local device Web UI.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -157,18 +185,11 @@ fun CrossPointDeviceSettingsScreen(
     val apSsid by viewModel.apSsid.collectAsStateWithLifecycle()
     val lanBaseUrl by viewModel.lanBaseUrl.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
+    val fontsInfo by viewModel.fontsInfo.collectAsStateWithLifecycle()
     val settingsList by viewModel.settingsList.collectAsStateWithLifecycle()
     val isLoadingSettings by viewModel.isLoadingSettings.collectAsStateWithLifecycle()
+    val settingsLoadError by viewModel.settingsLoadError.collectAsStateWithLifecycle()
 
-    // Plugin & Store State
-    val sdPlugins by viewModel.sdPlugins.collectAsStateWithLifecycle()
-    val isLoadingPlugins by viewModel.isLoadingPlugins.collectAsStateWithLifecycle()
-    val catalogPlugins by viewModel.catalogPlugins.collectAsStateWithLifecycle()
-    val isLoadingCatalog by viewModel.isLoadingCatalog.collectAsStateWithLifecycle()
-    val installingPluginName by viewModel.installingPluginName.collectAsStateWithLifecycle()
-    val pluginStoreSearchQuery by viewModel.pluginStoreSearchQuery.collectAsStateWithLifecycle()
-    val pluginStoreSelectedFilter by viewModel.pluginStoreSelectedFilter.collectAsStateWithLifecycle()
-    val pluginToConfigure by viewModel.pluginToConfigure.collectAsStateWithLifecycle()
     val deviceWebUiUrl by viewModel.deviceWebUiUrl.collectAsStateWithLifecycle()
 
     // SD Card Explorer State
@@ -178,6 +199,7 @@ fun CrossPointDeviceSettingsScreen(
     val fileLoadError by viewModel.fileLoadError.collectAsStateWithLifecycle()
     val isUploadingFile by viewModel.isUploadingFile.collectAsStateWithLifecycle()
     val isDownloadingFile by viewModel.isDownloadingFile.collectAsStateWithLifecycle()
+    val downloadingFilePath by viewModel.downloadingFilePath.collectAsStateWithLifecycle()
     val isUploadingFont by viewModel.isUploadingFont.collectAsStateWithLifecycle()
 
     LaunchedEffect(viewModel) {
@@ -186,19 +208,26 @@ fun CrossPointDeviceSettingsScreen(
         }
     }
 
-    // false = SD Card Explorer, true = Reader Settings & Plugins
-    var showSettings by remember { mutableStateOf(false) }
-    var showPluginStore by remember { mutableStateOf(false) }
+    // true = Reader Settings & Plugins (default), false = SD Card Explorer
+    var showSettings by rememberSaveable { mutableStateOf(true) }
     var activeDeviceWebView by remember { mutableStateOf<WebView?>(null) }
 
     var pendingFontUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingFontFileName by remember { mutableStateOf("") }
-    var pendingFontFamily by remember { mutableStateOf("") }
+    var pendingFontFileName by rememberSaveable { mutableStateOf("") }
+    var pendingFontFamily by rememberSaveable { mutableStateOf("") }
     var itemToDelete by remember { mutableStateOf<RemoteDavItem?>(null) }
-    var showAddressDialog by remember { mutableStateOf(false) }
-    var addressInputText by remember { mutableStateOf(lanBaseUrl) }
-    var ssidInputText by remember { mutableStateOf(apSsid) }
-    var addressInputError by remember { mutableStateOf(false) }
+    var showAddressDialog by rememberSaveable { mutableStateOf(false) }
+    var addressInputText by rememberSaveable { mutableStateOf(lanBaseUrl) }
+    var ssidInputText by rememberSaveable { mutableStateOf(apSsid) }
+    var addressInputError by rememberSaveable { mutableStateOf(false) }
+
+    val sleepScreenPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.uploadSleepScreen(uri)
+        }
+    }
 
     val uploadPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -212,11 +241,12 @@ fun CrossPointDeviceSettingsScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            val safeFontName = viewModel.extractSafeFontFileName(uri)
-            if (safeFontName != null) {
-                pendingFontUri = uri
-                pendingFontFileName = safeFontName
-                pendingFontFamily = safeFontName.substringBeforeLast('.')
+            viewModel.resolveSafeFontFileName(uri) { safeFontName ->
+                if (safeFontName != null) {
+                    pendingFontUri = uri
+                    pendingFontFileName = safeFontName
+                    pendingFontFamily = safeFontName.substringBeforeLast('.')
+                }
             }
         }
     }
@@ -233,22 +263,14 @@ fun CrossPointDeviceSettingsScreen(
 
     var backProgress by remember { mutableFloatStateOf(0f) }
 
-    // 1. Predictive Back for Plugin Config
-    PredictiveBackHandler(enabled = pluginToConfigure != null) { progress: Flow<BackEventCompat> ->
+    // 1. Predictive Back for Device Web-UI
+    PredictiveBackHandler(enabled = deviceWebUiUrl != null) { progress: Flow<BackEventCompat> ->
         try {
-            progress.collect { event -> backProgress = event.progress }
-            viewModel.closePluginConfig()
-        } catch (_: CancellationException) {
-            backProgress = 0f
-        } finally {
-            backProgress = 0f
-        }
-    }
-
-    // 2. Predictive Back for Device Web-UI
-    PredictiveBackHandler(enabled = pluginToConfigure == null && deviceWebUiUrl != null) { progress: Flow<BackEventCompat> ->
-        try {
-            progress.collect { event -> backProgress = event.progress }
+            progress.collect { event ->
+                if (activeDeviceWebView?.canGoBack() != true) {
+                    backProgress = event.progress
+                }
+            }
             if (activeDeviceWebView?.canGoBack() == true) {
                 activeDeviceWebView?.goBack()
             } else {
@@ -261,37 +283,9 @@ fun CrossPointDeviceSettingsScreen(
         }
     }
 
-    // 3. Predictive Back for Plugin Store
-    PredictiveBackHandler(enabled = pluginToConfigure == null && deviceWebUiUrl == null && showPluginStore) { progress: Flow<BackEventCompat> ->
-        try {
-            progress.collect { event -> backProgress = event.progress }
-            when {
-                pluginStoreSearchQuery.isNotEmpty() -> viewModel.setPluginStoreSearchQuery("")
-                pluginStoreSelectedFilter != 0 -> viewModel.setPluginStoreSelectedFilter(0)
-                else -> showPluginStore = false
-            }
-        } catch (_: CancellationException) {
-            backProgress = 0f
-        } finally {
-            backProgress = 0f
-        }
-    }
-
-    // 4. Predictive Back from Settings back to SD-Card Explorer
-    PredictiveBackHandler(enabled = pluginToConfigure == null && deviceWebUiUrl == null && !showPluginStore && !showAddressDialog && showSettings) { progress: Flow<BackEventCompat> ->
-        try {
-            progress.collect { event -> backProgress = event.progress }
-            showSettings = false
-        } catch (_: CancellationException) {
-            backProgress = 0f
-        } finally {
-            backProgress = 0f
-        }
-    }
-
-    // 5. Predictive Back inside subfolders of SD-Card Explorer
+    // 2. Predictive Back inside subfolders of SD-Card Explorer
     PredictiveBackHandler(
-        enabled = pluginToConfigure == null && deviceWebUiUrl == null && !showPluginStore && !showAddressDialog && !showSettings && currentDirectory != "/" && currentDirectory.isNotBlank()
+        enabled = deviceWebUiUrl == null && !showAddressDialog && !showSettings && currentDirectory != "/" && currentDirectory.isNotBlank()
     ) { progress: Flow<BackEventCompat> ->
         try {
             progress.collect { event -> backProgress = event.progress }
@@ -303,7 +297,21 @@ fun CrossPointDeviceSettingsScreen(
         }
     }
 
-    val isSubpageActive = pluginToConfigure != null || deviceWebUiUrl != null || showPluginStore
+    // 3. Predictive Back on SD-Card Explorer root returns to Reader tab
+    PredictiveBackHandler(
+        enabled = deviceWebUiUrl == null && !showAddressDialog && !showSettings && (currentDirectory == "/" || currentDirectory.isBlank())
+    ) { progress: Flow<BackEventCompat> ->
+        try {
+            progress.collect { event -> backProgress = event.progress }
+            showSettings = true
+        } catch (_: CancellationException) {
+            backProgress = 0f
+        } finally {
+            backProgress = 0f
+        }
+    }
+
+    val isSubpageActive = deviceWebUiUrl != null
     val effectsFloatSpec = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
     val spatialOffsetSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
 
@@ -313,20 +321,20 @@ fun CrossPointDeviceSettingsScreen(
         topBar = {
             Column {
                 TopAppBar(
+                    windowInsets = TopAppBarDefaults.windowInsets.union(
+                        androidx.compose.foundation.layout.WindowInsets.displayCutout.only(
+                            androidx.compose.foundation.layout.WindowInsetsSides.Horizontal
+                        )
+                    ),
                     title = {
-                        val activePlugin = pluginToConfigure
                         val activeWebUi = deviceWebUiUrl
                         val title = when {
-                            activePlugin != null -> activePlugin.name
                             activeWebUi != null -> stringResource(R.string.dev_title_web_ui)
-                            showPluginStore -> stringResource(R.string.dev_title_plugin_store)
                             showSettings -> stringResource(R.string.dev_title_device_settings)
                             else -> stringResource(R.string.dev_title_sd_card)
                         }
                         val subtitle = when {
-                            activePlugin != null -> stringResource(R.string.dev_title_plugin_config, activePlugin.folderName)
                             activeWebUi != null -> activeWebUi.removePrefix("http://")
-                            showPluginStore -> stringResource(R.string.dev_title_store_catalog)
                             showSettings -> if (isConnected) currentBaseUrl.removePrefix("http://") else stringResource(R.string.status_disconnected)
                             else -> if (currentDirectory.isBlank() || currentDirectory == "/") "/" else currentDirectory
                         }
@@ -364,7 +372,6 @@ fun CrossPointDeviceSettingsScreen(
                         IconButton(
                             onClick = {
                                 when {
-                                    pluginToConfigure != null -> viewModel.closePluginConfig()
                                     deviceWebUiUrl != null -> {
                                         if (activeDeviceWebView?.canGoBack() == true) {
                                             activeDeviceWebView?.goBack()
@@ -372,15 +379,10 @@ fun CrossPointDeviceSettingsScreen(
                                             viewModel.closeDeviceWebUi()
                                         }
                                     }
-                                    showPluginStore -> {
-                                        viewModel.setPluginStoreSearchQuery("")
-                                        viewModel.setPluginStoreSelectedFilter(0)
-                                        showPluginStore = false
-                                    }
-                                    showSettings -> showSettings = false
-                                    currentDirectory != "/" && currentDirectory.isNotBlank() -> {
+                                    !showSettings && currentDirectory != "/" && currentDirectory.isNotBlank() -> {
                                         viewModel.navigateUpDirectory()
                                     }
+                                    !showSettings -> showSettings = true
                                     else -> onNavigateBack()
                                 }
                             },
@@ -393,25 +395,13 @@ fun CrossPointDeviceSettingsScreen(
                         }
                     },
                     actions = {
-                        val currentPlugin = pluginToConfigure
                         when {
-                            currentPlugin != null -> {
-                                IconButton(
-                                    onClick = { viewModel.openPluginConfig(currentPlugin) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.dev_action_reload_plugin))
-                                }
-                            }
                             deviceWebUiUrl != null -> {
-                                // Clean TopAppBar in Web-UI
-                            }
-                            showPluginStore -> {
                                 IconButton(
-                                    onClick = { viewModel.loadPluginCatalog() },
+                                    onClick = { activeDeviceWebView?.reload() },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.dev_action_refresh_catalog))
+                                    Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.dev_action_refresh))
                                 }
                             }
                             showSettings -> {
@@ -439,9 +429,18 @@ fun CrossPointDeviceSettingsScreen(
 
                 if (isConnected && !isSubpageActive) {
                     PrimaryTabRow(
-                        selectedTabIndex = if (showSettings) 1 else 0,
+                        selectedTabIndex = if (showSettings) 0 else 1,
                         containerColor = MaterialTheme.colorScheme.surface
                     ) {
+                        Tab(
+                            selected = showSettings,
+                            onClick = {
+                                if (!showSettings) {
+                                    showSettings = true
+                                }
+                            },
+                            text = { Text(stringResource(R.string.dev_tab_settings), fontWeight = FontWeight.SemiBold) }
+                        )
                         Tab(
                             selected = !showSettings,
                             onClick = {
@@ -450,18 +449,6 @@ fun CrossPointDeviceSettingsScreen(
                                 }
                             },
                             text = { Text(stringResource(R.string.dev_tab_files), fontWeight = FontWeight.SemiBold) }
-                        )
-                        Tab(
-                            selected = showSettings,
-                            onClick = {
-                                if (!showSettings) {
-                                    showSettings = true
-                                    if (settingsList.isEmpty()) {
-                                        viewModel.loadDeviceData()
-                                    }
-                                }
-                            },
-                            text = { Text(stringResource(R.string.dev_tab_settings), fontWeight = FontWeight.SemiBold) }
                         )
                     }
                 }
@@ -474,10 +461,10 @@ fun CrossPointDeviceSettingsScreen(
         floatingActionButton = {
             if (!showSettings && !isSubpageActive && isConnected) {
                 ExtendedFloatingActionButton(
-                    onClick = { uploadPickerLauncher.launch("*/*") },
+                    onClick = { if (!isUploadingFile) uploadPickerLauncher.launch("*/*") },
                     icon = {
                         if (isUploadingFile) {
-                            LoadingIndicator(
+                            CircularWavyProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -499,9 +486,7 @@ fun CrossPointDeviceSettingsScreen(
         }
     ) { paddingValues ->
         val activeDestinationKey = when {
-            pluginToConfigure != null -> "PLUGIN_CONFIG"
             deviceWebUiUrl != null -> "WEB_UI"
-            showPluginStore -> "PLUGIN_STORE"
             showSettings -> "SETTINGS"
             else -> "FILES"
         }
@@ -531,6 +516,7 @@ fun CrossPointDeviceSettingsScreen(
                         items = remoteFiles,
                         isLoading = isLoadingFiles,
                         isDownloading = isDownloadingFile,
+                        downloadingFilePath = downloadingFilePath,
                         isConnected = isConnected,
                         connectionState = connectionState,
                         onNavigateTo = { path -> viewModel.loadDirectory(path) },
@@ -546,7 +532,8 @@ fun CrossPointDeviceSettingsScreen(
                             ssidInputText = apSsid
                             addressInputError = false
                             showAddressDialog = true
-                        }
+                        },
+                        onCreateDirectory = { newDir -> viewModel.createDirectory(newDir) }
                     )
                 }
 
@@ -555,30 +542,23 @@ fun CrossPointDeviceSettingsScreen(
                         isConnected = isConnected,
                         connectionState = connectionState,
                         currentBaseUrl = currentBaseUrl,
-                        onSaveQuickAddress = { newUrl -> viewModel.updateQuickLanAddress(newUrl) },
+                        onSaveQuickAddress = { newUrl, onResult -> viewModel.updateQuickLanAddress(newUrl, onResult) },
                         status = status,
+                        fontsInfo = fontsInfo,
                         settingsList = settingsList,
                         isLoading = isLoadingSettings,
-                        sdPlugins = sdPlugins,
-                        isLoadingPlugins = isLoadingPlugins,
-                        onTogglePlugin = { plugin, enabled -> viewModel.togglePlugin(plugin, enabled) },
-                        onConfigurePlugin = { plugin -> viewModel.openPluginConfig(plugin) },
-                        onOpenPluginStore = {
-                            showPluginStore = true
-                            if (catalogPlugins.isEmpty()) {
-                                viewModel.loadPluginCatalog()
-                            }
-                        },
-                        onInitPluginsDir = { viewModel.initPluginsDirectory() },
+                        settingsLoadError = settingsLoadError,
+                        onRetrySettings = { viewModel.loadDeviceData() },
                         onNavigateToExplorer = { path ->
                             showSettings = false
                             viewModel.loadDirectory(path)
                         },
-                        onUpdateSetting = { key, newValue -> viewModel.updateSetting(key, newValue) },
+                        onUpdateSetting = { key, newValue, label -> viewModel.updateSetting(key, newValue, label) },
                         onConnect = { viewModel.connectOrDiscover() },
                         onDirectHotspotConnect = { viewModel.connectToHotspot() },
                         onCancel = { viewModel.cancelConnectionAttempt() },
                         onOpenDeviceWebUi = { viewModel.openDeviceWebUi() },
+                        onOpenPluginsWebUi = { viewModel.openDeviceWebUi("/plugins") },
                         onChangeAddress = {
                             addressInputText = lanBaseUrl
                             ssidInputText = apSsid
@@ -586,38 +566,9 @@ fun CrossPointDeviceSettingsScreen(
                             showAddressDialog = true
                         },
                         isUploadingFont = isUploadingFont,
-                        onUploadFont = { fontPickerLauncher.launch("*/*") }
+                        onUploadFont = { fontPickerLauncher.launch("*/*") },
+                        onUploadSleepScreen = { sleepScreenPickerLauncher.launch("image/*") }
                     )
-                }
-
-                "PLUGIN_STORE" -> {
-                    PluginStoreSubpage(
-                        catalogPlugins = catalogPlugins,
-                        sdPlugins = sdPlugins,
-                        isLoadingCatalog = isLoadingCatalog,
-                        installingPluginName = installingPluginName,
-                        isConnected = isConnected,
-                        searchQuery = pluginStoreSearchQuery,
-                        onSearchQueryChange = viewModel::setPluginStoreSearchQuery,
-                        selectedFilter = pluginStoreSelectedFilter,
-                        onSelectedFilterChange = viewModel::setPluginStoreSelectedFilter,
-                        onRefreshCatalog = viewModel::loadPluginCatalog,
-                        onInstallPlugin = viewModel::installCatalogPlugin,
-                        onConfigurePlugin = viewModel::openPluginConfig
-                    )
-                }
-
-                "PLUGIN_CONFIG" -> {
-                    pluginToConfigure?.let { plugin ->
-                        PluginConfigSubpage(
-                            plugin = plugin,
-                            currentBaseUrl = currentBaseUrl,
-                            deviceStatus = status,
-                            onSaveConfig = { newConfigJson ->
-                                viewModel.savePluginConfig(plugin, newConfigJson)
-                            }
-                        )
-                    }
                 }
 
                 "WEB_UI" -> {
@@ -636,6 +587,7 @@ fun CrossPointDeviceSettingsScreen(
     pendingFontUri?.let { fontUri ->
         AlertDialog(
             onDismissRequest = { pendingFontUri = null },
+            modifier = Modifier.imePadding(),
             title = { Text(stringResource(R.string.dev_font_dialog_title), fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
@@ -643,9 +595,7 @@ fun CrossPointDeviceSettingsScreen(
                     onValueChange = { pendingFontFamily = it },
                     label = { Text(stringResource(R.string.dev_font_family_label)) },
                     singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .imePadding()
+                    modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
@@ -655,13 +605,17 @@ fun CrossPointDeviceSettingsScreen(
                         val family = pendingFontFamily.trim().ifBlank { fileName.substringBeforeLast('.') }
                         pendingFontUri = null
                         viewModel.uploadFont(fontUri, fileName, family)
-                    }
+                    },
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Text(stringResource(R.string.dev_btn_upload_font))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingFontUri = null }) {
+                TextButton(
+                    onClick = { pendingFontUri = null },
+                    shapes = ButtonDefaults.shapes()
+                ) {
                     Text(stringResource(R.string.dev_btn_cancel))
                 }
             }
@@ -672,12 +626,12 @@ fun CrossPointDeviceSettingsScreen(
     if (showAddressDialog) {
         AlertDialog(
             onDismissRequest = { showAddressDialog = false },
+            modifier = Modifier.imePadding(),
             title = { Text(stringResource(R.string.dev_dialog_wifi_title), fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .imePadding()
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
@@ -773,24 +727,32 @@ fun CrossPointDeviceSettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    if (viewModel.updateConnectionConfig(ssidInputText, addressInputText)) {
-                        addressInputError = false
-                        showAddressDialog = false
-                        if (showSettings) {
-                            viewModel.loadDeviceData()
-                        } else {
-                            viewModel.loadDirectory(currentDirectory)
+                TextButton(
+                    onClick = {
+                        viewModel.updateConnectionConfig(ssidInputText, addressInputText) { valid ->
+                            if (valid) {
+                                addressInputError = false
+                                showAddressDialog = false
+                                if (showSettings) {
+                                    viewModel.loadDeviceData()
+                                } else {
+                                    viewModel.loadDirectory(currentDirectory)
+                                }
+                            } else {
+                                addressInputError = true
+                            }
                         }
-                    } else {
-                        addressInputError = true
-                    }
-                }) {
+                    },
+                    shapes = ButtonDefaults.shapes()
+                ) {
                     Text(stringResource(R.string.dev_btn_save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAddressDialog = false }) {
+                TextButton(
+                    onClick = { showAddressDialog = false },
+                    shapes = ButtonDefaults.shapes()
+                ) {
                     Text(stringResource(R.string.dev_btn_cancel))
                 }
             }
@@ -831,9 +793,34 @@ internal fun CrossPointConnectionCard(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val isConnecting = connectionState is WifiConnectionState.ConnectingToAp ||
         connectionState is WifiConnectionState.SearchingOnLan
     val errorState = connectionState as? WifiConnectionState.Error
+    var localNetworkGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < 37 ||
+                context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        val currentGranted = Build.VERSION.SDK_INT < 37 ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        val becameGranted = !localNetworkGranted && currentGranted
+        localNetworkGranted = currentGranted
+        if (becameGranted) {
+            onConnect()
+        }
+        onPauseOrDispose {}
+    }
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        localNetworkGranted = granted
+        if (granted) {
+            onConnect()
+        }
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -880,37 +867,101 @@ internal fun CrossPointConnectionCard(
                 } else {
                     stringResource(R.string.dev_not_connected_title)
                 },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMediumEmphasized,
                 color = MaterialTheme.colorScheme.onSurface
             )
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            if (Build.VERSION.SDK_INT >= 37 && !localNetworkGranted) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.dev_local_network_permission_title),
+                            style = MaterialTheme.typography.labelLargeEmphasized,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Text(
+                            text = stringResource(R.string.dev_local_network_permission_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                                },
+                                shapes = ButtonDefaults.shapes()
+                            ) {
+                                Text(stringResource(R.string.dev_local_network_permission_btn))
+                            }
+                            TextButton(
+                                onClick = {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            ) {
+                                Text(stringResource(R.string.dev_local_network_open_settings_btn))
+                            }
+                        }
+                    }
+                }
+            }
+
             if (errorState != null) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite }
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.Top
                     ) {
                         Icon(
                             imageVector = Icons.Default.Error,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = errorState.message.ifBlank { stringResource(R.string.wifi_error_connection) },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = errorState.message.ifBlank { stringResource(R.string.wifi_error_connection) },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = stringResource(R.string.dev_error_troubleshooting_steps),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                            )
+                        }
                     }
                 }
             } else {
@@ -938,7 +989,8 @@ internal fun CrossPointConnectionCard(
                             MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
                             shape = RoundedCornerShape(12.dp)
                         )
-                        .padding(14.dp),
+                        .padding(14.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
@@ -960,7 +1012,7 @@ internal fun CrossPointConnectionCard(
                 OutlinedButton(
                     onClick = onCancel,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -970,7 +1022,7 @@ internal fun CrossPointConnectionCard(
                 Button(
                     onClick = onConnect,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -982,7 +1034,7 @@ internal fun CrossPointConnectionCard(
                 OutlinedButton(
                     onClick = onDirectHotspotConnect,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1004,41 +1056,38 @@ internal fun CrossPointConnectionCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NativeSettingsView(
     isConnected: Boolean,
     connectionState: WifiConnectionState,
     currentBaseUrl: String,
-    onSaveQuickAddress: (String) -> Boolean,
+    onSaveQuickAddress: (String, (Boolean) -> Unit) -> Unit,
     status: CrossPointStatus?,
+    fontsInfo: CrossPointFontsInfo?,
     settingsList: List<CrossPointSettingItem>,
     isLoading: Boolean,
-    sdPlugins: List<SdPluginInfo>,
-    isLoadingPlugins: Boolean,
-    onTogglePlugin: (SdPluginInfo, Boolean) -> Unit,
-    onConfigurePlugin: (SdPluginInfo) -> Unit,
-    onOpenPluginStore: () -> Unit,
-    onInitPluginsDir: () -> Unit,
+    settingsLoadError: String?,
+    onRetrySettings: () -> Unit,
     onNavigateToExplorer: (String) -> Unit,
-    onUpdateSetting: (String, Any) -> Unit,
+    onUpdateSetting: (String, Any, String?) -> Unit,
     onConnect: () -> Unit,
     onDirectHotspotConnect: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenDeviceWebUi: () -> Unit = {},
+    onOpenPluginsWebUi: () -> Unit = {},
     onChangeAddress: () -> Unit = {},
     isUploadingFont: Boolean = false,
-    onUploadFont: () -> Unit = {}
+    onUploadFont: () -> Unit = {},
+    onUploadSleepScreen: () -> Unit = {}
 ) {
     val resources = LocalResources.current
-    val isDe = LocalLocale.current.platformLocale.language == "de"
 
     var settingToPick by remember { mutableStateOf<Pair<CrossPointSettingItem, List<SettingOption>>?>(null) }
     var settingToEdit by remember { mutableStateOf<CrossPointSettingItem?>(null) }
-    var editValueText by remember { mutableStateOf("") }
-    var showPasswordText by remember { mutableStateOf(false) }
-    var addressFieldText by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
-    var addressFieldError by remember(currentBaseUrl) { mutableStateOf(false) }
+    var editValueText by rememberSaveable { mutableStateOf("") }
+    var showPasswordText by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -1057,165 +1106,55 @@ private fun NativeSettingsView(
                 onCancel = onCancel
             )
         } else {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.dev_status_connected),
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                        }
-
-                        status?.batteryPercent?.let { bat ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.dev_status_battery, bat),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = addressFieldText,
-                        onValueChange = {
-                            addressFieldText = it
-                            addressFieldError = false
-                        },
-                        label = { Text(stringResource(R.string.dev_label_device_address)) },
-                        isError = addressFieldError,
-                        supportingText = if (addressFieldError) {
-                            { Text(stringResource(R.string.device_error_invalid_address)) }
-                        } else {
-                            null
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                addressFieldError = !onSaveQuickAddress(addressFieldText)
-                            }
-                        ),
-                        trailingIcon = {
-                            IconButton(
-                                onClick = {
-                                    addressFieldError = !onSaveQuickAddress(addressFieldText)
-                                },
-                                modifier = Modifier.minimumInteractiveComponentSize()
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = resources.getString(R.string.dev_btn_save)
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = currentBaseUrl == "http://crosspoint.local",
-                            onClick = {
-                                addressFieldText = "http://crosspoint.local"
-                                addressFieldError = !onSaveQuickAddress("http://crosspoint.local")
-                            },
-                            label = { Text("crosspoint.local") }
-                        )
-                        FilterChip(
-                            selected = currentBaseUrl == "http://192.168.4.1",
-                            onClick = {
-                                addressFieldText = "http://192.168.4.1"
-                                addressFieldError = !onSaveQuickAddress("http://192.168.4.1")
-                            },
-                            label = { Text(stringResource(R.string.conn_chip_ap_ip)) }
-                        )
-                    }
-
-                    if (status != null) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        if (!status.deviceModel.isNullOrBlank()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(stringResource(R.string.dev_label_detected_model), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(status.deviceModel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(stringResource(R.string.dev_label_wifi_mode), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(status.wifiMode, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                        }
-                        if (status.firmwareVersion != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(stringResource(R.string.dev_label_firmware), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(status.firmwareVersion, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        if (status.freeHeap > 0) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(stringResource(R.string.dev_label_free_memory), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("${status.freeHeap / 1024} KB", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedButton(
-                        onClick = onOpenDeviceWebUi,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.dev_btn_open_web_ui))
-                    }
-                }
-            }
+            DeviceStatusAndAddressCard(
+                currentBaseUrl = currentBaseUrl,
+                status = status,
+                onSaveQuickAddress = onSaveQuickAddress,
+                onOpenDeviceWebUi = onOpenDeviceWebUi
+            )
         }
 
-        // Categorized Settings Cards
-        if (isLoading) {
+        // Categorized Settings Cards (keep existing settings visible during refreshes)
+        if (isLoading && settingsList.isEmpty()) {
             Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                LoadingIndicator()
+                LoadingIndicator(modifier = Modifier.size(36.dp))
+            }
+        } else if (settingsLoadError != null && settingsList.isEmpty()) {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Error,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.dev_settings_load_error),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = onRetrySettings,
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.onErrorContainer,
+                            contentColor = MaterialTheme.colorScheme.errorContainer
+                        )
+                    ) {
+                        Text(stringResource(R.string.dev_btn_retry))
+                    }
+                }
             }
         } else if (settingsList.isNotEmpty()) {
             val categorized = remember(settingsList, resources) {
@@ -1231,17 +1170,19 @@ private fun NativeSettingsView(
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
                             text = categoryTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
+                            style = MaterialTheme.typography.titleSmallEmphasized,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.semantics { heading() }
                         )
                         Spacer(modifier = Modifier.height(8.dp))
 
                         items.forEachIndexed { index, setting ->
                             SettingItemRow(
                                 setting = setting,
-                                isDe = isDe,
-                                onUpdateSetting = onUpdateSetting,
+                                resources = resources,
+                                onUpdateSetting = { key, newVal ->
+                                    onUpdateSetting(key, newVal, localizeSettingName(setting.name, resources))
+                                },
                                 onRequestPick = { s, opts -> settingToPick = s to opts },
                                 onRequestEdit = { s ->
                                     settingToEdit = s
@@ -1261,210 +1202,117 @@ private fun NativeSettingsView(
             }
         }
 
-        // SD-Plugins Card
-        Card(
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+        // Sleep Screen BMP Card (per A3)
+        if (isConnected) {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Default.Extension,
+                            imageVector = Icons.Default.Image,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.dev_plugins_section_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
+                            text = stringResource(R.string.dev_sleepscreen_section_title),
+                            style = MaterialTheme.typography.titleSmallEmphasized,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.semantics { heading() }
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (sdPlugins.isNotEmpty()) {
-                            Surface(
-                                shape = MaterialTheme.shapes.extraSmall,
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Text(
-                                    text = "${sdPlugins.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        FilledTonalButton(
-                            onClick = onOpenPluginStore,
-                            shape = MaterialTheme.shapes.extraSmall,
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 40.dp)
-                                .minimumInteractiveComponentSize(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.dev_btn_store), style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = stringResource(R.string.dev_plugins_section_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-
-                if (isLoadingPlugins) {
-                    Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                        LoadingIndicator(modifier = Modifier.size(24.dp))
-                    }
-                } else if (sdPlugins.isEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.small)
-                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                            .padding(12.dp)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = stringResource(R.string.dev_sleepscreen_section_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FilledTonalButton(
+                        onClick = onUploadSleepScreen,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = stringResource(R.string.dev_no_plugins_title),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.dev_no_plugins_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = onOpenPluginStore,
-                                shape = MaterialTheme.shapes.extraSmall
-                            ) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.dev_btn_plugin_store_github), style = MaterialTheme.typography.labelMedium)
-                            }
-                            FilledTonalButton(
-                                onClick = onInitPluginsDir,
-                                shape = MaterialTheme.shapes.extraSmall
-                            ) {
-                                Text(stringResource(R.string.dev_btn_create_folder), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                } else {
-                    sdPlugins.forEachIndexed { idx, plugin ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(MaterialTheme.shapes.small)
-                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(MaterialTheme.shapes.extraSmall)
-                                            .background(
-                                                if (plugin.isEnabled) MaterialTheme.colorScheme.primaryContainer
-                                                else MaterialTheme.colorScheme.surfaceVariant
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Extension,
-                                            contentDescription = null,
-                                            tint = if (plugin.isEnabled) MaterialTheme.colorScheme.onPrimaryContainer
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = plugin.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = "v${plugin.version}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        Text(
-                                            text = plugin.description,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-
-                                Switch(
-                                    checked = plugin.isEnabled,
-                                    onCheckedChange = { onTogglePlugin(plugin, it) }
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                TextButton(
-                                    onClick = { onNavigateToExplorer("${plugin.parentDir.trimEnd('/')}/${plugin.folderName}") },
-                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                                ) {
-                                    Text(stringResource(R.string.dev_btn_files), style = MaterialTheme.typography.labelMedium)
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                FilledTonalButton(
-                                    onClick = { onConfigurePlugin(plugin) },
-                                    shape = MaterialTheme.shapes.extraSmall,
-                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                                ) {
-                                    Text(stringResource(R.string.dev_btn_configure), style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
-                        if (idx < sdPlugins.size - 1) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                        }
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.dev_sleepscreen_btn_choose))
                     }
                 }
             }
         }
 
-        // Vector Fonts Card (CrossPoint v2.0)
-        if (isConnected && status?.vectorFonts == true) {
+        // SD-Plugins Card (via CrossPoint /plugins Web-UI)
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Extension,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.dev_plugins_section_title),
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.semantics { heading() }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.dev_plugins_webui_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledTonalButton(
+                        onClick = onOpenPluginsWebUi,
+                        enabled = isConnected,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.dev_btn_open_plugins_webui),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onNavigateToExplorer("/plugins") },
+                        enabled = isConnected,
+                        shapes = ButtonDefaults.shapes()
+                    ) {
+                        Text(stringResource(R.string.dev_btn_files), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+
+        // Fonts Card (CrossPoint v2.0+: .cpfont on all devices, TTF/OTF/TTC when vectorFonts == true)
+        if (isConnected && (fontsInfo?.supported == true || status?.vectorFonts == true)) {
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -1486,9 +1334,9 @@ private fun NativeSettingsView(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = stringResource(R.string.dev_fonts_section_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                style = MaterialTheme.typography.titleSmallEmphasized,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.semantics { heading() }
                             )
                         }
                         Surface(
@@ -1510,15 +1358,47 @@ private fun NativeSettingsView(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val installedFamilies = fontsInfo?.families.orEmpty()
+                    if (installedFamilies.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = stringResource(R.string.dev_fonts_installed_label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            installedFamilies.forEach { family ->
+                                SuggestionChip(
+                                    onClick = {},
+                                    enabled = false,
+                                    label = {
+                                        Text(
+                                            text = family,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                     FilledTonalButton(
                         onClick = onUploadFont,
                         enabled = !isUploadingFont,
-                        shape = MaterialTheme.shapes.small,
+                        shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (isUploadingFont) {
-                            LoadingIndicator(modifier = Modifier.size(16.dp))
+                            CircularWavyProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(stringResource(R.string.dev_btn_uploading_font))
                         } else {
@@ -1538,7 +1418,7 @@ private fun NativeSettingsView(
 
         AlertDialog(
             onDismissRequest = { settingToPick = null },
-            title = { Text(localizeSettingName(setting.name, isDe), fontWeight = FontWeight.Bold) },
+            title = { Text(localizeSettingName(setting.name, resources), fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier
@@ -1556,13 +1436,14 @@ private fun NativeSettingsView(
                                 .clip(RoundedCornerShape(8.dp))
                                 .selectable(
                                     selected = isSelected,
+                                    role = androidx.compose.ui.semantics.Role.RadioButton,
                                     onClick = {
                                         val outVal: Any = if (setting.value is Number) {
                                             opt.value.toIntOrNull() ?: opt.value
                                         } else {
                                             opt.value
                                         }
-                                        onUpdateSetting(setting.key, outVal)
+                                        onUpdateSetting(setting.key, outVal, localizeSettingName(setting.name, resources))
                                         settingToPick = null
                                     }
                                 )
@@ -1595,21 +1476,18 @@ private fun NativeSettingsView(
 
     // Text Input Dialog (Username, Password, URL, Device Name)
     settingToEdit?.let { setting ->
-        val isPassword = setting.key.contains("password", ignoreCase = true)
+        val isPassword = isSensitiveSettingKey(setting.key)
 
         AlertDialog(
             onDismissRequest = { settingToEdit = null },
-            title = { Text(localizeSettingName(setting.name, isDe), fontWeight = FontWeight.Bold) },
+            modifier = Modifier.imePadding(),
+            title = { Text(localizeSettingName(setting.name, resources), fontWeight = FontWeight.Bold) },
             text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .imePadding()
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = editValueText,
                         onValueChange = { editValueText = it },
-                        label = { Text(localizeSettingName(setting.name, isDe)) },
+                        label = { Text(localizeSettingName(setting.name, resources)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         visualTransformation = if (isPassword && !showPasswordText) PasswordVisualTransformation() else VisualTransformation.None,
@@ -1618,6 +1496,7 @@ private fun NativeSettingsView(
                             {
                                 IconButton(
                                     onClick = { showPasswordText = !showPasswordText },
+                                    shapes = IconButtonDefaults.shapes(),
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
                                     Icon(
@@ -1637,15 +1516,19 @@ private fun NativeSettingsView(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onUpdateSetting(setting.key, editValueText.trim())
+                        onUpdateSetting(setting.key, editValueText.trim(), localizeSettingName(setting.name, resources))
                         settingToEdit = null
-                    }
+                    },
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Text(stringResource(R.string.dev_btn_save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { settingToEdit = null }) {
+                TextButton(
+                    onClick = { settingToEdit = null },
+                    shapes = ButtonDefaults.shapes()
+                ) {
                     Text(stringResource(R.string.dev_btn_cancel))
                 }
             }
@@ -1654,9 +1537,182 @@ private fun NativeSettingsView(
 }
 
 @Composable
+private fun DeviceStatusAndAddressCard(
+    currentBaseUrl: String,
+    status: CrossPointStatus?,
+    onSaveQuickAddress: (String, (Boolean) -> Unit) -> Unit,
+    onOpenDeviceWebUi: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val resources = LocalResources.current
+    var addressFieldText by rememberSaveable(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
+    var addressFieldError by rememberSaveable(currentBaseUrl) { mutableStateOf(false) }
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.dev_status_connected),
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+
+                status?.batteryPercent?.let { bat ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = stringResource(R.string.dev_status_battery, bat),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = addressFieldText,
+                onValueChange = {
+                    addressFieldText = it
+                    addressFieldError = false
+                },
+                label = { Text(stringResource(R.string.dev_label_device_address)) },
+                isError = addressFieldError,
+                supportingText = if (addressFieldError) {
+                    { Text(stringResource(R.string.device_error_invalid_address)) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        onSaveQuickAddress(addressFieldText) { ok -> addressFieldError = !ok }
+                    }
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = {
+                            onSaveQuickAddress(addressFieldText) { ok -> addressFieldError = !ok }
+                        },
+                        shapes = IconButtonDefaults.shapes(),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = resources.getString(R.string.dev_btn_save)
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = currentBaseUrl == "http://crosspoint.local",
+                    onClick = {
+                        addressFieldText = "http://crosspoint.local"
+                        onSaveQuickAddress("http://crosspoint.local") { ok -> addressFieldError = !ok }
+                    },
+                    label = { Text("crosspoint.local") }
+                )
+                FilterChip(
+                    selected = currentBaseUrl == "http://192.168.4.1",
+                    onClick = {
+                        addressFieldText = "http://192.168.4.1"
+                        onSaveQuickAddress("http://192.168.4.1") { ok -> addressFieldError = !ok }
+                    },
+                    label = { Text(stringResource(R.string.conn_chip_ap_ip)) }
+                )
+            }
+
+            if (status != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                if (!status.deviceModel.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(stringResource(R.string.dev_label_detected_model), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(status.deviceModel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(stringResource(R.string.dev_label_wifi_mode), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(status.wifiMode, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                }
+                if (status.firmwareVersion != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(stringResource(R.string.dev_label_firmware), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(status.firmwareVersion, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (status.freeHeap > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(stringResource(R.string.dev_label_free_memory), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            com.crosssend.app.util.formatFileSize(status.freeHeap, LocalLocale.current.platformLocale),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = onOpenDeviceWebUi,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.dev_btn_open_web_ui))
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingItemRow(
     setting: CrossPointSettingItem,
-    isDe: Boolean,
+    resources: Resources,
     onUpdateSetting: (String, Any) -> Unit,
     onRequestPick: (CrossPointSettingItem, List<SettingOption>) -> Unit,
     onRequestEdit: (CrossPointSettingItem) -> Unit,
@@ -1665,42 +1721,53 @@ private fun SettingItemRow(
     // 1. Boolean Switch
     if (isBooleanSetting(setting)) {
         val isChecked = parseBooleanValue(setting.value)
+        val haptic = LocalHapticFeedback.current
         Row(
             modifier = modifier
                 .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .toggleable(
+                    value = isChecked,
+                    role = Role.Switch,
+                    onValueChange = { checked ->
+                        haptic.performHapticFeedback(
+                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff
+                        )
+                        val outVal: Any = when {
+                            setting.options.size == 2 && setting.value is Number -> if (checked) 1 else 0
+                            setting.value is Boolean -> checked
+                            setting.value is Number || setting.value.toString() == "0" || setting.value.toString() == "1" -> if (checked) 1 else 0
+                            else -> checked
+                        }
+                        onUpdateSetting(setting.key, outVal)
+                    }
+                )
                 .padding(vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                 Text(
-                    text = localizeSettingName(setting.name, isDe),
+                    text = localizeSettingName(setting.name, resources),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
             }
             Switch(
                 checked = isChecked,
-                onCheckedChange = { checked ->
-                    val outVal: Any = when {
-                        setting.options.size == 2 && setting.value is Number -> if (checked) 1 else 0
-                        setting.value is Boolean -> checked
-                        setting.value is Number || setting.value.toString() == "0" || setting.value.toString() == "1" -> if (checked) 1 else 0
-                        else -> checked
-                    }
-                    onUpdateSetting(setting.key, outVal)
-                }
+                onCheckedChange = null
             )
         }
         return
     }
 
     // 2. Option Picker
-    val options = resolveSettingOptions(setting, isDe)
+    val options = resolveSettingOptions(setting, resources)
     if (!options.isNullOrEmpty()) {
         val currentStr = setting.value.toString().trim()
         val matchingOpt = options.firstOrNull { it.value.equals(currentStr, ignoreCase = true) }
-        val displayLabel = matchingOpt?.label ?: getSettingDisplayLabel(setting, isDe)
+        val displayLabel = matchingOpt?.label ?: getSettingDisplayLabel(setting, resources)
 
         Row(
             modifier = modifier
@@ -1713,7 +1780,7 @@ private fun SettingItemRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = localizeSettingName(setting.name, isDe),
+                text = localizeSettingName(setting.name, resources),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f).padding(end = 8.dp)
@@ -1721,7 +1788,8 @@ private fun SettingItemRow(
 
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.widthIn(max = 176.dp)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1755,16 +1823,19 @@ private fun SettingItemRow(
     if (isNumber) {
         val rawNum = (setting.value as? Number)?.toFloat() ?: setting.value.toString().toFloatOrNull() ?: 0f
         val minVal = setting.min?.toFloat() ?: 0f
-        val maxVal = setting.max?.toFloat() ?: 60f
+        val maxVal = setting.max?.toFloat() ?: rawNum.coerceAtLeast(100f)
         val safeMax = if (maxVal > minVal) maxVal else minVal + 1f
         val stepVal = setting.step?.toFloat() ?: 1f
+        val isFractionalStep = stepVal > 0f && abs(stepVal - stepVal.roundToInt()) > 0.001f
         val steps = if (stepVal > 0f) (((safeMax - minVal) / stepVal).toInt() - 1).coerceAtLeast(0) else 0
         val coercedVal = rawNum.coerceIn(minVal, safeMax)
-        val sliderState = rememberSliderState(
-            value = coercedVal,
-            steps = steps,
-            trackRange = minVal..safeMax
-        )
+        val sliderState = key(setting.key, minVal, safeMax, steps) {
+            rememberSliderState(
+                value = coercedVal,
+                steps = steps,
+                trackRange = minVal..safeMax
+            )
+        }
         LaunchedEffect(coercedVal) {
             if (abs(sliderState.value - coercedVal) > 0.001f) {
                 sliderState.value = coercedVal
@@ -1772,10 +1843,22 @@ private fun SettingItemRow(
         }
 
         val unit = when {
-            setting.key.contains("margin", true) -> " px"
+            setting.key.contains("margin", true) -> stringResource(R.string.dev_unit_px)
             setting.key.contains("timeout", true) || setting.key.contains("sleep", true) -> stringResource(R.string.dev_unit_minutes)
-            setting.key.contains("size", true) -> " pt"
+            setting.key.contains("size", true) -> stringResource(R.string.dev_unit_pt)
             else -> ""
+        }
+
+        val locale = LocalLocale.current.platformLocale
+        val formattedValue = if (isFractionalStep) {
+            remember(locale, sliderState.value) {
+                java.text.NumberFormat.getNumberInstance(locale).apply {
+                    maximumFractionDigits = 2
+                    minimumFractionDigits = 0
+                }.format(sliderState.value)
+            }
+        } else {
+            sliderState.value.roundToInt().toString()
         }
 
         Column(modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -1783,9 +1866,10 @@ private fun SettingItemRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(localizeSettingName(setting.name, isDe), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(localizeSettingName(setting.name, resources), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 Text(
-                    text = "${sliderState.value.toInt()}$unit",
+                    text = "$formattedValue$unit",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -1802,7 +1886,8 @@ private fun SettingItemRow(
                     } else {
                         newVal
                     }
-                    onUpdateSetting(setting.key, rounded.toInt())
+                    val outVal: Any = if (isFractionalStep) rounded.toDouble() else rounded.roundToInt()
+                    onUpdateSetting(setting.key, outVal)
                 }
             )
         }
@@ -1810,7 +1895,7 @@ private fun SettingItemRow(
     }
 
     // 4. Text Setting
-    val isPassword = setting.key.contains("password", ignoreCase = true)
+    val isPassword = isSensitiveSettingKey(setting.key)
     val valStr = setting.value.toString().trim()
     val notSetLabel = stringResource(R.string.dev_value_not_set)
     val displayVal = when {
@@ -1830,19 +1915,23 @@ private fun SettingItemRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = localizeSettingName(setting.name, isDe),
+            text = localizeSettingName(setting.name, resources),
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f)
         )
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.widthIn(max = 176.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
                 text = displayVal,
                 style = MaterialTheme.typography.bodySmall,
-                color = if (displayVal == notSetLabel) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface,
+                color = if (displayVal == notSetLabel) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             Spacer(modifier = Modifier.width(4.dp))
             Icon(
@@ -1853,6 +1942,20 @@ private fun SettingItemRow(
             )
         }
     }
+}
+
+private fun isSensitiveSettingKey(key: String): Boolean {
+    val lower = key.lowercase(Locale.ROOT)
+    return lower.contains("password") ||
+        lower.contains("passwd") ||
+        lower.contains("passphrase") ||
+        lower.contains("secret") ||
+        lower.contains("token") ||
+        lower.contains("apikey") ||
+        lower.contains("api_key") ||
+        lower == "pwd" ||
+        lower.endsWith("_pwd") ||
+        lower.endsWith("_pass")
 }
 
 private fun isBooleanSetting(setting: CrossPointSettingItem): Boolean {
@@ -1878,9 +1981,8 @@ private fun isBooleanSetting(setting: CrossPointSettingItem): Boolean {
     if (setting.options.isEmpty() && (strVal == "0" || strVal == "1" || strVal == "" || strVal == "null")) {
         if (name.startsWith("show") || name.startsWith("use") || name.startsWith("clear") ||
             name.startsWith("move") || name.startsWith("enable") || name.startsWith("disable") ||
-            name.contains("hidden") || name.contains("battery") || name.contains("style") ||
-            name.contains("daylight") || name.contains("header") ||
-            key.contains("invert") || key.contains("battery") || key.contains("wifi_sleep") ||
+            name.contains("hidden") || name.contains("daylight") || name.contains("header") ||
+            key.contains("invert") || key.contains("wifi_sleep") ||
             key.contains("clock_enable") || key.contains("daylight") || key.contains("header")
         ) {
             return true
@@ -1901,13 +2003,13 @@ private fun parseBooleanValue(value: Any): Boolean {
     }
 }
 
-private fun resolveSettingOptions(setting: CrossPointSettingItem, isDe: Boolean): List<SettingOption>? {
+private fun resolveSettingOptions(setting: CrossPointSettingItem, resources: Resources): List<SettingOption>? {
     val key = setting.key.lowercase(Locale.ROOT)
     val name = setting.name.lowercase(Locale.ROOT)
 
     if (setting.options.isNotEmpty()) {
         return setting.options.mapIndexed { idx, opt ->
-            val label = localizeOption(opt, isDe)
+            val label = localizeOption(opt, resources)
             val optVal = if (setting.value is Number || setting.value.toString().toIntOrNull() != null) {
                 idx.toString()
             } else {
@@ -1918,356 +2020,245 @@ private fun resolveSettingOptions(setting: CrossPointSettingItem, isDe: Boolean)
     }
 
     if (key.contains("matching") || name.contains("document matching")) {
-        return if (isDe) {
-            listOf(
-                SettingOption("0", "Dateiname (Filename)"),
-                SettingOption("1", "Buchtitel (Title)"),
-                SettingOption("2", "Vollständiger Pfad")
-            )
-        } else {
-            listOf(
-                SettingOption("0", "Filename"),
-                SettingOption("1", "Book Title"),
-                SettingOption("2", "Full Path")
-            )
-        }
+        return listOf(
+            SettingOption("0", resources.getString(R.string.dev_opt_match_filename)),
+            SettingOption("1", resources.getString(R.string.dev_opt_match_title)),
+            SettingOption("2", resources.getString(R.string.dev_opt_match_path))
+        )
     }
     if (key.contains("metadata") && (key.contains("send") || name.contains("send document metadata"))) {
-        return if (isDe) {
-            listOf(
-                SettingOption("0", "Deaktiviert"),
-                SettingOption("1", "Nur Lesefortschritt"),
-                SettingOption("2", "Vollständige Metadaten")
-            )
-        } else {
-            listOf(
-                SettingOption("0", "Disabled"),
-                SettingOption("1", "Reading Progress Only"),
-                SettingOption("2", "Full Metadata")
-            )
-        }
+        return listOf(
+            SettingOption("0", resources.getString(R.string.dev_opt_meta_disabled)),
+            SettingOption("1", resources.getString(R.string.dev_opt_meta_progress)),
+            SettingOption("2", resources.getString(R.string.dev_opt_meta_complete))
+        )
     }
     if (key.contains("sync") && (key.contains("behavior") || name.contains("sync behavior"))) {
-        return if (isDe) {
-            listOf(
-                SettingOption("0", "Nur Abrufen (Pull)"),
-                SettingOption("1", "Nur Senden (Push)"),
-                SettingOption("2", "Beidseitig (2-Wege-Sync)")
-            )
-        } else {
-            listOf(
-                SettingOption("0", "Pull Only"),
-                SettingOption("1", "Push Only"),
-                SettingOption("2", "Two-Way Sync")
-            )
-        }
+        return listOf(
+            SettingOption("0", resources.getString(R.string.dev_opt_sync_pull)),
+            SettingOption("1", resources.getString(R.string.dev_opt_sync_push)),
+            SettingOption("2", resources.getString(R.string.dev_opt_sync_two_way))
+        )
     }
 
     if (key == "clock" || name == "clock" || key.contains("clock_format")) {
-        return if (isDe) {
-            listOf(
-                SettingOption("0", "Aus"),
-                SettingOption("1", "12-Stunden-Format"),
-                SettingOption("2", "24-Stunden-Format")
-            )
-        } else {
-            listOf(
-                SettingOption("0", "Off"),
-                SettingOption("1", "12-Hour Format"),
-                SettingOption("2", "24-Hour Format")
-            )
-        }
+        return listOf(
+            SettingOption("0", resources.getString(R.string.dev_opt_clock_off)),
+            SettingOption("1", resources.getString(R.string.dev_opt_clock_12h)),
+            SettingOption("2", resources.getString(R.string.dev_opt_clock_24h))
+        )
     }
 
     if (key.contains("sleep") && (key.contains("time") || key.contains("timeout")) || name.contains("time to sleep")) {
-        return if (isDe) {
-            listOf(
-                SettingOption("5", "5 Minuten"),
-                SettingOption("10", "10 Minuten"),
-                SettingOption("15", "15 Minuten"),
-                SettingOption("30", "30 Minuten"),
-                SettingOption("0", "Nie (Aus)")
-            )
-        } else {
-            listOf(
-                SettingOption("5", "5 Minutes"),
-                SettingOption("10", "10 Minutes"),
-                SettingOption("15", "15 Minutes"),
-                SettingOption("30", "30 Minutes"),
-                SettingOption("0", "Never (Off)")
-            )
-        }
+        return listOf(
+            SettingOption("5", resources.getString(R.string.dev_opt_sleep_5)),
+            SettingOption("10", resources.getString(R.string.dev_opt_sleep_10)),
+            SettingOption("15", resources.getString(R.string.dev_opt_sleep_15)),
+            SettingOption("30", resources.getString(R.string.dev_opt_sleep_30)),
+            SettingOption("0", resources.getString(R.string.dev_opt_sleep_never))
+        )
     }
 
     if (key.contains("rotation") || key.contains("orientation")) {
-        return if (isDe) {
-            listOf(
-                SettingOption("0", "Hochformat (0°)"),
-                SettingOption("1", "Querformat (90°)"),
-                SettingOption("2", "Kopfstehend (180°)"),
-                SettingOption("3", "Querformat (270°)")
-            )
-        } else {
-            listOf(
-                SettingOption("0", "Portrait (0°)"),
-                SettingOption("1", "Landscape (90°)"),
-                SettingOption("2", "Inverted Portrait (180°)"),
-                SettingOption("3", "Inverted Landscape (270°)")
-            )
-        }
+        return listOf(
+            SettingOption("0", resources.getString(R.string.dev_opt_rot_0)),
+            SettingOption("1", resources.getString(R.string.dev_opt_rot_90)),
+            SettingOption("2", resources.getString(R.string.dev_opt_rot_180)),
+            SettingOption("3", resources.getString(R.string.dev_opt_rot_270))
+        )
     }
 
     if (key.contains("timezone") || key.contains("tz") || key.contains("gmt") || name.contains("timezone") || name.contains("zeitzone")) {
-        return if (isDe) {
-            listOf(
-                SettingOption("-12", "UTC-12:00 (Bakerinsel)"),
-                SettingOption("-11", "UTC-11:00 (Samoa)"),
-                SettingOption("-10", "UTC-10:00 (Hawaii)"),
-                SettingOption("-9", "UTC-09:00 (Alaska)"),
-                SettingOption("-8", "UTC-08:00 (Pazifik / Los Angeles)"),
-                SettingOption("-7", "UTC-07:00 (Mountain / Denver)"),
-                SettingOption("-6", "UTC-06:00 (Central / Chicago)"),
-                SettingOption("-5", "UTC-05:00 (Eastern / New York)"),
-                SettingOption("-4", "UTC-04:00 (Atlantik / Santiago)"),
-                SettingOption("-3", "UTC-03:00 (Buenos Aires, São Paulo)"),
-                SettingOption("-2", "UTC-02:00 (Mittelatlantik)"),
-                SettingOption("-1", "UTC-01:00 (Azoren, Kap Verde)"),
-                SettingOption("0", "UTC±00:00 (London, Dublin, Lissabon)"),
-                SettingOption("1", "UTC+01:00 (Berlin, Paris, Rom, Wien)"),
-                SettingOption("2", "UTC+02:00 (Kairo, Helsinki, Athen)"),
-                SettingOption("3", "UTC+03:00 (Moskau, Istanbul, Riad)"),
-                SettingOption("4", "UTC+04:00 (Dubai, Baku)"),
-                SettingOption("5", "UTC+05:00 (Karatschi, Taschkent)"),
-                SettingOption("6", "UTC+06:00 (Dhaka, Almaty)"),
-                SettingOption("7", "UTC+07:00 (Bangkok, Jakarta)"),
-                SettingOption("8", "UTC+08:00 (Singapur, Peking, Perth)"),
-                SettingOption("9", "UTC+09:00 (Tokio, Seoul)"),
-                SettingOption("10", "UTC+10:00 (Sydney, Melbourne)"),
-                SettingOption("11", "UTC+11:00 (Nouméa, Salomonen)"),
-                SettingOption("12", "UTC+12:00 (Auckland, Fidschi)"),
-                SettingOption("13", "UTC+13:00 (Tonga)"),
-                SettingOption("14", "UTC+14:00 (Kiritimati)")
-            )
-        } else {
-            listOf(
-                SettingOption("-12", "UTC-12:00 (Baker Island)"),
-                SettingOption("-11", "UTC-11:00 (Samoa)"),
-                SettingOption("-10", "UTC-10:00 (Hawaii)"),
-                SettingOption("-9", "UTC-09:00 (Alaska)"),
-                SettingOption("-8", "UTC-08:00 (Pacific / Los Angeles)"),
-                SettingOption("-7", "UTC-07:00 (Mountain / Denver)"),
-                SettingOption("-6", "UTC-06:00 (Central / Chicago)"),
-                SettingOption("-5", "UTC-05:00 (Eastern / New York)"),
-                SettingOption("-4", "UTC-04:00 (Atlantic / Santiago)"),
-                SettingOption("-3", "UTC-03:00 (Buenos Aires, São Paulo)"),
-                SettingOption("-2", "UTC-02:00 (Mid-Atlantic)"),
-                SettingOption("-1", "UTC-01:00 (Azores, Cape Verde)"),
-                SettingOption("0", "UTC±00:00 (London, Dublin, Lisbon)"),
-                SettingOption("1", "UTC+01:00 (Berlin, Paris, Rome, Vienna)"),
-                SettingOption("2", "UTC+02:00 (Cairo, Helsinki, Athens)"),
-                SettingOption("3", "UTC+03:00 (Moscow, Istanbul, Riyadh)"),
-                SettingOption("4", "UTC+04:00 (Dubai, Baku)"),
-                SettingOption("5", "UTC+05:00 (Karachi, Tashkent)"),
-                SettingOption("6", "UTC+06:00 (Dhaka, Almaty)"),
-                SettingOption("7", "UTC+07:00 (Bangkok, Jakarta)"),
-                SettingOption("8", "UTC+08:00 (Singapore, Beijing, Perth)"),
-                SettingOption("9", "UTC+09:00 (Tokyo, Seoul)"),
-                SettingOption("10", "UTC+10:00 (Sydney, Melbourne)"),
-                SettingOption("11", "UTC+11:00 (Noumea, Solomon Islands)"),
-                SettingOption("12", "UTC+12:00 (Auckland, Fiji)"),
-                SettingOption("13", "UTC+13:00 (Tonga)"),
-                SettingOption("14", "UTC+14:00 (Kiritimati)")
-            )
+        val tzLabels = resources.getStringArray(R.array.dev_tz_labels)
+        return tzLabels.mapIndexed { index, label ->
+            SettingOption((index - 12).toString(), label)
         }
     }
 
     return null
 }
 
-private fun getSettingDisplayLabel(setting: CrossPointSettingItem, isDe: Boolean): String {
+private fun getSettingDisplayLabel(setting: CrossPointSettingItem, resources: Resources): String {
     val strVal = setting.value.toString().trim()
     val key = setting.key.lowercase(Locale.ROOT)
 
     if (setting.options.isNotEmpty()) {
         val intIdx = strVal.toIntOrNull()
         if (intIdx != null && intIdx in setting.options.indices) {
-            return localizeOption(setting.options[intIdx], isDe)
+            return localizeOption(setting.options[intIdx], resources)
         }
         val match = setting.options.firstOrNull { it.equals(strVal, ignoreCase = true) }
         if (match != null) {
-            return localizeOption(match, isDe)
+            return localizeOption(match, resources)
         }
     }
 
     return when {
         key.contains("matching") -> when (strVal) {
-            "0" -> if (isDe) "Dateiname" else "File Name"
-            "1" -> if (isDe) "Buchtitel" else "Book Title"
-            "2" -> if (isDe) "Pfad" else "Path"
+            "0" -> resources.getString(R.string.dev_opt_match_filename_short)
+            "1" -> resources.getString(R.string.dev_opt_match_title)
+            "2" -> resources.getString(R.string.dev_opt_match_path_short)
             else -> strVal
         }
         key.contains("metadata") -> when (strVal) {
-            "0" -> if (isDe) "Deaktiviert" else "Disabled"
-            "1" -> if (isDe) "Fortschritt" else "Progress"
-            "2" -> if (isDe) "Vollständig" else "Complete"
+            "0" -> resources.getString(R.string.dev_opt_meta_disabled)
+            "1" -> resources.getString(R.string.dev_opt_meta_progress_short)
+            "2" -> resources.getString(R.string.dev_opt_meta_complete_short)
             else -> strVal
         }
         key.contains("sync") && key.contains("behavior") -> when (strVal) {
-            "0" -> if (isDe) "Nur Abrufen (Pull)" else "Pull only"
-            "1" -> if (isDe) "Nur Senden (Push)" else "Push only"
-            "2" -> if (isDe) "2-Wege" else "Two-way"
+            "0" -> resources.getString(R.string.dev_opt_sync_pull)
+            "1" -> resources.getString(R.string.dev_opt_sync_push)
+            "2" -> resources.getString(R.string.dev_opt_sync_two_way_short)
             else -> strVal
         }
         key == "clock" || key.contains("clock_format") -> when (strVal) {
-            "0" -> if (isDe) "Aus" else "Off"
-            "1" -> "12h"
-            "2" -> "24h"
+            "0" -> resources.getString(R.string.dev_opt_clock_off)
+            "1" -> resources.getString(R.string.dev_opt_clock_12h_short)
+            "2" -> resources.getString(R.string.dev_opt_clock_24h_short)
             else -> strVal
         }
         key.contains("sleep") && (key.contains("time") || key.contains("timeout")) -> when (strVal) {
-            "0" -> if (isDe) "Nie" else "Never"
-            else -> if (isDe) "$strVal Min." else "$strVal min."
+            "0" -> resources.getString(R.string.dev_opt_sleep_never_short)
+            else -> resources.getString(R.string.dev_opt_sleep_minutes_short, strVal)
         }
         else -> strVal.ifBlank { "-" }
     }
 }
 
-private fun localizeOption(rawOption: String, isDe: Boolean): String {
-    if (!isDe) {
-        return rawOption
-    }
+private fun localizeOption(rawOption: String, resources: Resources): String {
     val opt = rawOption.trim()
-    return when (opt.lowercase(Locale.ROOT)) {
-        "classic" -> "Klassisch (Classic)"
-        "lyra" -> "Lyra"
-        "lyra extended" -> "Lyra Erweitert"
-        "roundedraff" -> "Rounded Raff"
-        "dark" -> "Dunkel (Schwarz)"
-        "light" -> "Hell (Weiß)"
-        "custom" -> "Eigenes Bild"
-        "cover" -> "Aktuelles Buch-Cover"
-        "cover + custom" -> "Cover, sonst Bild"
-        "none" -> "Keiner"
-        "quick resume" -> "Schnell-Fortsetzen"
-        "transparent" -> "Transparent"
-        "fit" -> "Einpassen (Fit)"
-        "crop" -> "Zuschneiden (Crop)"
-        "contrast" -> "Hoher Kontrast"
-        "inverted" -> "Invertiert"
-        "never" -> "Nie"
-        "in reader" -> "Nur beim Lesen"
-        "always" -> "Immer"
-        "1 page" -> "Jede Seite"
-        "5 pages" -> "Alle 5 Seiten"
-        "10 pages" -> "Alle 10 Seiten"
-        "15 pages" -> "Alle 15 Seiten"
-        "30 pages" -> "Alle 30 Seiten"
-        "noto serif" -> "Noto Serif (Standard)"
-        "noto sans" -> "Noto Sans"
-        "12 pt" -> "12 pt"
-        "14 pt" -> "14 pt"
-        "16 pt" -> "16 pt (Standard)"
-        "18 pt" -> "18 pt"
-        "tight" -> "Eng (Tight)"
-        "normal" -> "Normal"
-        "wide" -> "Weit (Wide)"
-        "extra wide" -> "Sehr weit"
-        "justify" -> "Blocksatz"
-        "left" -> "Linksbündig"
-        "center" -> "Zentriert"
-        "right" -> "Rechtsbündig"
-        "book's style" -> "Buch-Standard"
-        "portrait" -> "Hochformat (0°)"
-        "landscape cw" -> "Querformat (90°)"
-        "portrait 180°" -> "Kopfstehend (180°)"
-        "landscape ccw" -> "Querformat (270°)"
-        "display" -> "Bilder anzeigen"
-        "placeholder" -> "Platzhalter anzeigen"
-        "suppress" -> "Bilder ausblenden"
-        "list" -> "Listenansicht"
-        "toolbar" -> "Symbolleiste"
-        "prev/next" -> "Oben: Zurück / Unten: Vor"
-        "next/prev" -> "Oben: Vor / Unten: Zurück"
-        "disabled" -> "Deaktiviert"
-        "off" -> "Aus"
-        "on" -> "Ein"
-        "tap" -> "Tippen (Tap)"
-        "swipe" -> "Wischen (Swipe)"
-        "inverted tap" -> "Invertiertes Tippen"
-        "chapter skip" -> "Kapitel überspringen"
-        "orientation change" -> "Ausrichtung drehen"
-        "kosync" -> "KOSync ausführen"
-        "bookmark" -> "Lesezeichen"
-        "dictionary" -> "Wörterbuch"
-        "ignore" -> "Ignorieren"
-        "sleep" -> "Standby"
-        "page turn" -> "Seite umblättern"
-        "refresh screen" -> "Bildschirm auffrischen"
-        "footnotes" -> "Fußnoten"
-        "confirm" -> "Bestätigen"
-        else -> rawOption
+    val resId = when (opt.lowercase(Locale.ROOT)) {
+        "classic" -> R.string.dev_opt_classic
+        "lyra" -> R.string.dev_opt_lyra
+        "lyra extended" -> R.string.dev_opt_lyra_extended
+        "roundedraff" -> R.string.dev_opt_roundedraff
+        "dark" -> R.string.dev_opt_dark
+        "light" -> R.string.dev_opt_light
+        "custom" -> R.string.dev_opt_custom
+        "cover" -> R.string.dev_opt_cover
+        "cover + custom" -> R.string.dev_opt_cover_custom
+        "none" -> R.string.dev_opt_none
+        "quick resume" -> R.string.dev_opt_quick_resume
+        "transparent" -> R.string.dev_opt_transparent
+        "fit" -> R.string.dev_opt_fit
+        "crop" -> R.string.dev_opt_crop
+        "contrast" -> R.string.dev_opt_contrast
+        "inverted" -> R.string.dev_opt_inverted
+        "never" -> R.string.dev_opt_sleep_never_short
+        "in reader" -> R.string.dev_opt_in_reader
+        "always" -> R.string.dev_opt_always
+        "1 page" -> R.string.dev_opt_1_page
+        "5 pages" -> R.string.dev_opt_5_pages
+        "10 pages" -> R.string.dev_opt_10_pages
+        "15 pages" -> R.string.dev_opt_15_pages
+        "30 pages" -> R.string.dev_opt_30_pages
+        "noto serif" -> R.string.dev_opt_noto_serif
+        "noto sans" -> R.string.dev_opt_noto_sans
+        "16 pt" -> R.string.dev_opt_16_pt
+        "tight" -> R.string.dev_opt_tight
+        "normal" -> R.string.dev_opt_normal
+        "wide" -> R.string.dev_opt_wide
+        "extra wide" -> R.string.dev_opt_extra_wide
+        "justify" -> R.string.dev_opt_justify
+        "left" -> R.string.dev_opt_left
+        "center" -> R.string.dev_opt_center
+        "right" -> R.string.dev_opt_right
+        "book's style" -> R.string.dev_opt_books_style
+        "portrait" -> R.string.dev_opt_rot_0
+        "landscape cw" -> R.string.dev_opt_rot_90
+        "portrait 180°" -> R.string.dev_opt_rot_180
+        "landscape ccw" -> R.string.dev_opt_rot_270
+        "display" -> R.string.dev_opt_display
+        "placeholder" -> R.string.dev_opt_placeholder
+        "suppress" -> R.string.dev_opt_suppress
+        "list" -> R.string.dev_opt_list
+        "toolbar" -> R.string.dev_opt_toolbar
+        "prev/next" -> R.string.dev_opt_prev_next
+        "next/prev" -> R.string.dev_opt_next_prev
+        "disabled" -> R.string.dev_opt_meta_disabled
+        "off" -> R.string.dev_opt_clock_off
+        "on" -> R.string.dev_opt_on
+        "tap" -> R.string.dev_opt_tap
+        "swipe" -> R.string.dev_opt_swipe
+        "inverted tap" -> R.string.dev_opt_inverted_tap
+        "chapter skip" -> R.string.dev_opt_chapter_skip
+        "orientation change" -> R.string.dev_opt_orientation_change
+        "kosync" -> R.string.dev_opt_kosync
+        "bookmark" -> R.string.dev_opt_bookmark
+        "dictionary" -> R.string.dev_opt_dictionary
+        "ignore" -> R.string.dev_opt_ignore
+        "sleep" -> R.string.dev_opt_sleep
+        "page turn" -> R.string.dev_opt_page_turn
+        "refresh screen" -> R.string.dev_opt_refresh_screen
+        "footnotes" -> R.string.dev_opt_footnotes
+        "confirm" -> R.string.dev_opt_confirm
+        "dithered", "black & white dithered", "b&w dithered" -> R.string.dev_opt_dithered
+        else -> 0
     }
+    return if (resId != 0) resources.getString(resId) else rawOption
 }
 
-private fun localizeSettingName(rawName: String, isDe: Boolean): String {
-    if (!isDe) {
-        return rawName
+private fun localizeSettingName(rawName: String, resources: Resources): String {
+    val resId = when (rawName) {
+        "Sleep Screen" -> R.string.dev_setting_sleep_screen
+        "Sleep Screen Cover Mode" -> R.string.dev_setting_sleep_cover_mode
+        "Sleep Screen Cover Filter" -> R.string.dev_setting_sleep_cover_filter
+        "Quick Resume on Timeout" -> R.string.dev_setting_quick_resume
+        "Hide Battery %" -> R.string.dev_setting_hide_battery
+        "Refresh Frequency" -> R.string.dev_setting_refresh_freq
+        "UI Theme" -> R.string.dev_setting_ui_theme
+        "Night Mode" -> R.string.dev_setting_night_mode
+        "Reader Font Family" -> R.string.dev_setting_font_family
+        "Reader Font Size" -> R.string.dev_setting_font_size
+        "Line Spacing" -> R.string.dev_setting_line_spacing
+        "Screen Margin" -> R.string.dev_setting_screen_margin
+        "Paragraph Alignment" -> R.string.dev_setting_paragraph_alignment
+        "Embedded Style" -> R.string.dev_setting_embedded_style
+        "Focus Reading" -> R.string.dev_setting_focus_reading
+        "Hyphenation" -> R.string.dev_setting_hyphenation
+        "Reading Orientation" -> R.string.dev_setting_reading_orientation
+        "Extra Paragraph Spacing" -> R.string.dev_setting_extra_paragraph_spacing
+        "Text Anti-Aliasing" -> R.string.dev_setting_text_aa
+        "Images" -> R.string.dev_setting_images
+        "Reader Menu Style" -> R.string.dev_setting_menu_style
+        "Side Button Layout (Reader)" -> R.string.dev_setting_side_buttons
+        "Touch Reader Controls" -> R.string.dev_setting_touch_controls
+        "Long-Press Button Behavior" -> R.string.dev_setting_long_press
+        "Long-Press Menu" -> R.string.dev_setting_long_press_menu
+        "Short Power Button Click" -> R.string.dev_setting_short_power
+        "Tilt Page Turn" -> R.string.dev_setting_tilt_turn
+        "Quick-Return from Footnotes" -> R.string.dev_setting_quick_return_footnotes
+        "Time to Sleep" -> R.string.dev_setting_time_to_sleep
+        "Show Hidden Files" -> R.string.dev_setting_show_hidden
+        "Use Book Metadata" -> R.string.dev_setting_use_metadata
+        "Clear Read Books from Recent List" -> R.string.dev_setting_clear_recent
+        "Move Finished Books to Read Folder" -> R.string.dev_setting_move_finished
+        "Download Folder" -> R.string.dev_setting_download_folder
+        "Send Document Metadata" -> R.string.dev_setting_send_metadata
+        "Document Matching" -> R.string.dev_setting_doc_matching
+        "Sync Behavior" -> R.string.dev_setting_sync_behavior
+        "Clock" -> R.string.dev_setting_clock
+        "Clock Format" -> R.string.dev_setting_clock_format
+        "Time Zone" -> R.string.dev_setting_time_zone
+        "Daylight Saving" -> R.string.dev_setting_daylight_saving
+        "Show in Header" -> R.string.dev_setting_show_header
+        "Battery" -> R.string.dev_setting_battery
+        "KOReader Username" -> R.string.dev_setting_ko_user
+        "KOReader Password" -> R.string.dev_setting_ko_pass
+        "Sync Server URL" -> R.string.dev_setting_ko_url
+        "Bluetooth Page Turner" -> R.string.dev_setting_bt_turner
+        "Kerning" -> R.string.dev_setting_kerning
+        "Dictionary" -> R.string.dev_setting_dictionary
+        "Highlights & Clippings" -> R.string.dev_setting_highlights
+        "Sync Clippings" -> R.string.dev_setting_sync_clippings
+        "Sync Bookmarks" -> R.string.dev_setting_sync_bookmarks
+        "UI Font" -> R.string.dev_setting_ui_font
+        "Save Vocabulary Lookups" -> R.string.dev_setting_save_vocabulary
+        "Paragraph Indentation" -> R.string.dev_setting_paragraph_indentation
+        else -> 0
     }
-    return when (rawName) {
-        "Sleep Screen" -> "Ruhebildschirm"
-        "Sleep Screen Cover Mode" -> "Cover-Skalierung im Standby"
-        "Sleep Screen Cover Filter" -> "Cover-Filter im Standby"
-        "Quick Resume on Timeout" -> "Schnell-Fortsetzen bei Timeout"
-        "Hide Battery %" -> "Akkustand in %"
-        "Refresh Frequency" -> "Bildschirm-Auffrischungsrate"
-        "UI Theme" -> "Design-Theme"
-        "Night Mode" -> "Nachtmodus (Invertieren)"
-        "Reader Font Family" -> "Schriftart im Reader"
-        "Reader Font Size" -> "Schriftgröße"
-        "Line Spacing" -> "Zeilenabstand"
-        "Screen Margin" -> "Seitenrand"
-        "Paragraph Alignment" -> "Textausrichtung"
-        "Embedded Style" -> "Buch-eigenes Stylesheet nutzen"
-        "Focus Reading" -> "Fokus-Lesemodus (Bionic)"
-        "Hyphenation" -> "Silbentrennung"
-        "Reading Orientation" -> "Leseausrichtung"
-        "Extra Paragraph Spacing" -> "Zusätzlicher Absatzabstand"
-        "Text Anti-Aliasing" -> "Text-Kantenglättung"
-        "Images" -> "Bilder in Büchern"
-        "Reader Menu Style" -> "Menüstil im Reader"
-        "Side Button Layout (Reader)" -> "Seitentasten-Belegung"
-        "Touch Reader Controls" -> "Touch-Gesten beim Lesen"
-        "Long-Press Button Behavior" -> "Langer Tastendruck"
-        "Long-Press Menu" -> "Langer Druck Menüfunktion"
-        "Short Power Button Click" -> "Kurzer Power-Tastendruck"
-        "Tilt Page Turn" -> "Umblättern durch Neigen"
-        "Quick-Return from Footnotes" -> "Schnell-Rückkehr aus Fußnoten"
-        "Time to Sleep" -> "Automatischer Ruhezustand nach"
-        "Show Hidden Files" -> "Versteckte Dateien anzeigen"
-        "Use Book Metadata" -> "Buch-Metadaten nutzen"
-        "Clear Read Books from Recent List" -> "Gelesene Bücher aus Verlauf entfernen"
-        "Move Finished Books to Read Folder" -> "Gelesene Bücher in 'read'-Ordner verschieben"
-        "Download Folder" -> "Download-Verzeichnis"
-        "Send Document Metadata" -> "Dokument-Metadaten an Sync senden"
-        "Document Matching" -> "Dokumenten-Abgleich"
-        "Sync Behavior" -> "Synchronisations-Richtung"
-        "Clock" -> "Uhranzeige"
-        "Clock Format" -> "Uhrzeit-Format"
-        "Time Zone" -> "Zeitzone"
-        "Daylight Saving" -> "Sommerzeit (DST)"
-        "Show in Header" -> "In Kopfzeile anzeigen"
-        "Battery" -> "Batterie-Anzeige"
-        "KOReader Username" -> "KOReader Benutzername"
-        "KOReader Password" -> "KOReader Passwort"
-        "Sync Server URL" -> "KOReader Server URL"
-        "Bluetooth Page Turner" -> "Bluetooth-Blätterfernbedienung"
-        "Kerning" -> "Kerning (Buchstabenabstand)"
-        "Dictionary" -> "Wörterbuch (StarDict)"
-        "Highlights & Clippings" -> "Markierungen & Notizen"
-        "Sync Clippings" -> "Markierungen synchronisieren"
-        "Sync Bookmarks" -> "Lesezeichen synchronisieren"
-        else -> rawName
-    }
+    return if (resId != 0) resources.getString(resId) else rawName
 }
 
 private fun categorizeSettings(
@@ -2286,16 +2277,18 @@ private fun categorizeSettings(
         val k = item.key.lowercase(Locale.ROOT)
         val n = item.name.lowercase(Locale.ROOT)
 
+        val isUiFont = k == "uifont" || k == "ui_font" || n == "ui font"
         when {
             cat == "cloud" || k.contains("koreader") || k.contains("sync") || n.contains("koreader") || n.contains("matching") -> {
                 cloudItems.add(item)
             }
-            cat == "reader" || k.contains("font") || k.contains("spacing") || k.contains("margin") || k.contains("alignment") || k.contains("reading") || k.contains("hyphenation") ||
-                k.contains("kerning") || k.contains("dictionary") || k.contains("stardict") || k.contains("clipping") || k.contains("highlight") || k.contains("bookmark") || k.contains("footnote") || k.contains("ruby") -> {
-                readerItems.add(item)
-            }
-            cat == "display" || k.contains("theme") || k.contains("screen") || k.contains("refresh") || k.contains("invert") -> {
+            cat == "display" || isUiFont || k.contains("theme") || k.contains("screen") || k.contains("refresh") || k.contains("invert") -> {
                 displayItems.add(item)
+            }
+            cat == "reader" || k.contains("font") || k.contains("spacing") || k.contains("margin") || k.contains("alignment") || k.contains("reading") || k.contains("hyphenation") ||
+                k.contains("kerning") || k.contains("dictionary") || k.contains("stardict") || k.contains("vocab") || k.contains("indent") ||
+                k.contains("clipping") || k.contains("highlight") || k.contains("bookmark") || k.contains("footnote") || k.contains("ruby") -> {
+                readerItems.add(item)
             }
             cat == "controls" || k.contains("button") || k.contains("touch") || k.contains("tilt") || k.contains("press") ||
                 k.contains("bluetooth") || k.contains("bt_") || k.contains("turner") || k.contains("remote") || k.contains("gesture") -> {

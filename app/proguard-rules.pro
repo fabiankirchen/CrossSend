@@ -1,19 +1,5 @@
 # CrossSend ProGuard / R8 Rules
 
-# Keep WebView JavascriptInterface methods (ScopedPluginJsBridge)
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
--keepattributes JavascriptInterface,*Annotation*
-
-# Keep CrossSend data/network/plugin models
--keep class com.crosssend.app.data.local.** { *; }
--keep class com.crosssend.app.network.** { *; }
--keep class com.crosssend.app.ui.screens.SdPluginInfo { *; }
--keep class com.crosssend.app.ui.screens.CatalogPlugin { *; }
--keep class com.crosssend.app.ui.screens.ScopedPluginJsBridge { *; }
--keep class com.crosssend.app.converter.EInkImageOptimizer$Companion$CrossPointHardwareProfile { *; }
-
 # Room Database
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep @androidx.room.Entity class * { *; }
@@ -26,8 +12,13 @@
 -keeppackagenames org.jsoup.nodes
 -dontwarn org.jsoup.**
 
-# PdfBox-Android & BouncyCastle
--keep class com.tom_roush.** { *; }
+# PdfBox-Android & BouncyCastle (minimal keeps for resource loading, PDDocument, text stripping, font metrics)
+-keep class com.tom_roush.pdfbox.android.PDFBoxResourceLoader { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.PDDocument { *; }
+-keep class com.tom_roush.pdfbox.text.PDFTextStripper { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.font.** { *; }
+-keep class com.tom_roush.fontbox.afm.** { *; }
+-keep class com.tom_roush.fontbox.cmap.** { *; }
 -dontwarn com.tom_roush.**
 -dontwarn org.bouncycastle.**
 
@@ -43,4 +34,8 @@
     public static int v(...);
     public static int d(...);
     public static int i(...);
+}
+-assumenosideeffects class com.crosssend.app.util.SafeLogger {
+    public static void d(...);
+    public void d(...);
 }

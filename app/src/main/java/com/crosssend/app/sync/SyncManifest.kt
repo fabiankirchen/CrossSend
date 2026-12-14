@@ -55,7 +55,7 @@ object SyncManifestCodec {
         val status = when (doc.syncStatus) {
             SyncStatus.ARCHIVED, SyncStatus.PENDING_DELETE -> SyncManifestStatus.ARCHIVED
             SyncStatus.SYNCED, SyncStatus.PENDING_UPLOAD -> SyncManifestStatus.ACTIVE
-            SyncStatus.FAILED -> return null
+            SyncStatus.PROCESSING, SyncStatus.FAILED -> return null
         }
         val safeRemotePath = try {
             WebDavClient.sanitizeRemotePath(doc.remotePath)
@@ -65,14 +65,19 @@ object SyncManifestCodec {
         val cleanUrl = doc.sourceUrl?.trim()?.takeIf {
             it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
         }
+        val effectiveSourceUrl = if (status == SyncManifestStatus.ARCHIVED && safeRemotePath.isNotBlank()) {
+            null
+        } else {
+            cleanUrl
+        }
         val updatedAt = when (status) {
             SyncManifestStatus.ARCHIVED -> doc.archivedAt ?: doc.createdAt
             SyncManifestStatus.ACTIVE -> doc.createdAt
         }
         return SyncManifestEntry(
-            key = canonicalKey(cleanUrl, safeRemotePath),
+            key = canonicalKey(effectiveSourceUrl, safeRemotePath),
             type = doc.type,
-            sourceUrl = cleanUrl,
+            sourceUrl = effectiveSourceUrl,
             title = doc.title.take(300),
             author = doc.author?.take(200),
             renderMode = doc.renderMode,
@@ -100,7 +105,11 @@ object SyncManifestCodec {
                 val rawRemotePath = obj.optString("remotePath", "").trim()
                 val safeRemotePath = if (rawRemotePath.isNotBlank()) {
                     try {
-                        WebDavClient.sanitizeRemotePath(rawRemotePath)
+                        val sanitized = WebDavClient.sanitizeRemotePath(rawRemotePath)
+                        if (sanitized == "/" || sanitized.substringAfterLast('/').isBlank()) {
+                            continue
+                        }
+                        sanitized
                     } catch (_: Exception) {
                         continue
                     }
@@ -171,15 +180,22 @@ object SyncManifestCodec {
         val arr = JSONArray()
         for (entry in manifest.entries.take(MAX_MANIFEST_ENTRIES)) {
             val obj = JSONObject()
-            obj.put("key", entry.key)
+            val serializedKey = if (entry.status == SyncManifestStatus.ARCHIVED && entry.remotePath.isNotBlank()) {
+                entry.remotePath
+            } else {
+                entry.key
+            }
+            obj.put("key", serializedKey)
             obj.put("type", entry.type.name)
-            entry.sourceUrl?.let { obj.put("sourceUrl", it) }
-            obj.put("title", entry.title)
-            entry.author?.let { obj.put("author", it) }
+            if (entry.status != SyncManifestStatus.ARCHIVED) {
+                entry.sourceUrl?.let { obj.put("sourceUrl", it) }
+                obj.put("title", entry.title)
+                entry.author?.let { obj.put("author", it) }
+                entry.excerpt?.let { obj.put("excerpt", it) }
+            }
             obj.put("renderMode", entry.renderMode.name)
             obj.put("fileName", entry.fileName)
             obj.put("remotePath", entry.remotePath)
-            entry.excerpt?.let { obj.put("excerpt", it) }
             obj.put("status", entry.status.name)
             obj.put("createdAt", entry.createdAt)
             obj.put("updatedAt", entry.updatedAt)
@@ -195,13 +211,25 @@ object SyncManifestCodec {
         nowMs: Long = System.currentTimeMillis()
     ): List<SyncManifestEntry> {
         val merged = linkedMapOf<String, SyncManifestEntry>()
+        val remotePathToKey = mutableMapOf<String, String>()
         for (entry in remote) {
             merged[entry.key] = entry
+            if (entry.remotePath.isNotBlank()) {
+                remotePathToKey[entry.remotePath] = entry.key
+            }
         }
         for (entry in local) {
-            val existing = merged[entry.key]
+            val matchedKey = when {
+                merged.containsKey(entry.key) -> entry.key
+                entry.remotePath.isNotBlank() -> remotePathToKey[entry.remotePath]
+                else -> null
+            }
+            val existing = matchedKey?.let { merged[it] }
             if (existing == null) {
                 merged[entry.key] = entry
+                if (entry.remotePath.isNotBlank()) {
+                    remotePathToKey[entry.remotePath] = entry.key
+                }
             } else {
                 val winner = when {
                     entry.updatedAt > existing.updatedAt -> entry
@@ -209,7 +237,13 @@ object SyncManifestCodec {
                     entry.status == SyncManifestStatus.ARCHIVED -> entry
                     else -> existing
                 }
-                merged[entry.key] = winner
+                if (matchedKey != winner.key) {
+                    merged.remove(matchedKey)
+                }
+                merged[winner.key] = winner
+                if (winner.remotePath.isNotBlank()) {
+                    remotePathToKey[winner.remotePath] = winner.key
+                }
             }
         }
         val cutoff = nowMs - TOMBSTONE_RETENTION_MS

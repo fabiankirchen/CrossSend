@@ -1,15 +1,19 @@
 package com.crosssend.app.ui.components
 
 import android.graphics.Bitmap
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -18,25 +22,35 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Inventory2
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,22 +62,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLocale
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crosssend.app.R
 import com.crosssend.app.data.local.DocumentEntity
+import com.crosssend.app.data.local.DomainHostUtils
 import com.crosssend.app.data.model.DocumentType
 import com.crosssend.app.data.model.SyncStatus
 import com.crosssend.app.util.EpubCoverLoader
+import com.crosssend.app.util.formatFileSize
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun DocumentCoverCard(
     document: DocumentEntity,
@@ -71,227 +95,287 @@ fun DocumentCoverCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit = {},
     onLongClick: (() -> Unit)? = null,
+    onSelect: (() -> Unit)? = null,
+    onResend: ((DocumentEntity) -> Unit)? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
-    uploadProgress: Float? = null,
-    onRetry: ((DocumentEntity) -> Unit)? = null
+    showDeleteButton: Boolean = false,
+    uploadProgressFlow: StateFlow<Map<Long, Float>>? = null,
+    onRetry: ((DocumentEntity) -> Unit)? = null,
+    onOpenInBrowser: ((DocumentEntity) -> Unit)? = null,
+    coverModifier: Modifier = Modifier
 ) {
+    val uploadProgress by remember(document.id, uploadProgressFlow) {
+        uploadProgressFlow?.map { it[document.id] }?.distinctUntilChanged() ?: flowOf(null)
+    }.collectAsStateWithLifecycle(initialValue = null)
     val context = LocalContext.current
-    var coverBitmap by remember(document.id, document.localPath, document.fileSizeBytes, document.renderMode) { mutableStateOf<Bitmap?>(null) }
+    val locale = LocalLocale.current.platformLocale
+    val haptics = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
 
+    val cornerRadius by animateDpAsState(
+        targetValue = when {
+            isPressed -> 12.dp
+            isSelected -> 28.dp
+            else -> 20.dp
+        },
+        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "coverCardCorner"
+    )
+    val cardShape = RoundedCornerShape(cornerRadius)
+
+    var coverBitmap by remember(document.id, document.localPath, document.fileSizeBytes, document.renderMode) {
+        mutableStateOf<Bitmap?>(null)
+    }
     LaunchedEffect(document.id, document.localPath, document.fileSizeBytes, document.renderMode) {
         coverBitmap = EpubCoverLoader.loadCover(context, document)
     }
 
-    Card(
+    val selectLabel = stringResource(R.string.card_action_select)
+    ElevatedCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(6.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
+            .then(
+                if (isSelected) {
+                    Modifier.border(2.dp, MaterialTheme.colorScheme.primary, cardShape)
+                } else {
+                    Modifier
+                }
             ),
-        shape = RoundedCornerShape(20.dp),
-        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-        colors = CardDefaults.cardColors(
-            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceContainerLow
+        shape = cardShape,
+        elevation = CardDefaults.elevatedCardElevation(
+            defaultElevation = 2.dp,
+            pressedElevation = 6.dp
+        ),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            }
         )
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(0.72f)
-        ) {
-            // Layer 1 (Background / Cover Image)
-            if (coverBitmap != null) {
-                Image(
-                    bitmap = coverBitmap!!.asImageBitmap(),
-                    contentDescription = document.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            if (document.type == DocumentType.BOOK) {
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        MaterialTheme.colorScheme.tertiaryContainer,
-                                        MaterialTheme.colorScheme.surfaceContainerHighest
-                                    )
-                                )
-                            } else {
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        MaterialTheme.colorScheme.primaryContainer,
-                                        MaterialTheme.colorScheme.surfaceContainerHigh
-                                    )
-                                )
-                            }
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (document.type == DocumentType.BOOK) {
-                            Icons.AutoMirrored.Filled.MenuBook
-                        } else {
-                            Icons.AutoMirrored.Filled.Article
-                        },
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .alpha(0.22f),
-                        tint = if (document.type == DocumentType.BOOK) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        }
-                    )
-                }
-            }
-
-            // Layer 2 (Bottom Gradient Scrim for legibility)
-            val scrimSurface = MaterialTheme.colorScheme.surface
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.42f to Color.Transparent,
-                            0.70f to scrimSurface.copy(alpha = 0.78f),
-                            1.0f to scrimSurface.copy(alpha = 0.94f)
-                        )
-                    )
-            )
-
-            // Layer 3 (Top Overlay Row — Alignment.TopCenter)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(start = 8.dp, top = 4.dp, end = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Top-Start: Sync Status pill
-                val canRetryPill = document.syncStatus == SyncStatus.FAILED && onRetry != null && !isSelectionMode
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f),
-                    modifier = if (canRetryPill) {
-                        Modifier
-                            .clip(CircleShape)
-                            .clickable { onRetry?.invoke(document) }
+                .fillMaxSize()
+                .clip(cardShape)
+                .then(
+                    if (isSelectionMode) {
+                        Modifier.semantics { selected = isSelected }
                     } else {
                         Modifier
                     }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val statusColors = com.crosssend.app.ui.theme.LocalStatusColors.current
-                        when (document.syncStatus) {
-                            SyncStatus.SYNCED -> {
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = statusColors.synced
-                                )
-                                Text(
-                                    text = stringResource(R.string.card_cover_status_synced),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = statusColors.synced
-                                )
-                            }
-                            SyncStatus.PENDING_UPLOAD -> {
-                                val isUploadingNow = uploadProgress != null
-                                Icon(
-                                    imageVector = Icons.Default.CloudUpload,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = if (isUploadingNow) MaterialTheme.colorScheme.primary else statusColors.pending
-                                )
-                                Text(
-                                    text = if (isUploadingNow) {
-                                        "${(uploadProgress!! * 100).toInt().coerceIn(0, 100)}%"
-                                    } else {
-                                        stringResource(R.string.card_cover_status_pending)
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (isUploadingNow) MaterialTheme.colorScheme.primary else statusColors.pending
-                                )
-                            }
-                            SyncStatus.FAILED -> {
-                                Icon(
-                                    imageVector = if (canRetryPill) Icons.Default.Refresh else Icons.Default.Error,
-                                    contentDescription = if (canRetryPill) stringResource(R.string.main_action_retry) else null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                                Text(
-                                    text = stringResource(R.string.card_status_failed),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                            SyncStatus.PENDING_DELETE -> {
-                                Text(
-                                    text = stringResource(R.string.card_cover_status_deleting),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            SyncStatus.ARCHIVED -> {
-                                Icon(
-                                    imageVector = Icons.Outlined.Inventory2,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = stringResource(R.string.card_status_archived),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                )
+                .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = LocalIndication.current,
+                    onClick = onClick,
+                    onLongClickLabel = if (isSelectionMode) null else selectLabel,
+                    onLongClick = onLongClick?.let { callback ->
+                        {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            callback()
                         }
+                    }
+                )
+        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Top Media Container
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.15f)
+            ) {
+                val bmp = coverBitmap
+                if (bmp != null) {
+                    val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
+                    Image(
+                        bitmap = imageBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(coverModifier)
+                            .clip(RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius))
+                    )
+                } else {
+                    val isBook = document.type == DocumentType.BOOK
+                    val typeIcon = when (document.type) {
+                        DocumentType.ARTICLE -> Icons.AutoMirrored.Filled.Article
+                        DocumentType.BOOK -> Icons.AutoMirrored.Filled.MenuBook
+                        DocumentType.TEXT -> Icons.AutoMirrored.Filled.Notes
+                        DocumentType.SLEEP -> Icons.Default.Bedtime
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                if (isBook) {
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                            MaterialTheme.colorScheme.surfaceContainerHighest
+                                        )
+                                    )
+                                } else {
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            MaterialTheme.colorScheme.primaryContainer,
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        )
+                                    )
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = typeIcon,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .alpha(0.32f),
+                            tint = if (isBook) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
                     }
                 }
 
-                // Top-End: Selection Checkbox or Delete Button
-                if (isSelectionMode) {
-                    Checkbox(
-                        checked = isSelected,
-                        onCheckedChange = { onClick() }
+                // Top Overlay Row
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, top = 8.dp, end = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DocumentStatusBadge(
+                        syncStatus = document.syncStatus,
+                        uploadProgress = uploadProgress,
+                        compact = true,
+                        onRetry = if (document.syncStatus == SyncStatus.FAILED && onRetry != null && !isSelectionMode) {
+                            { onRetry(document) }
+                        } else {
+                            null
+                        }
                     )
-                } else {
-                    IconButton(
-                        onClick = { onDelete(document) },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.82f),
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Delete,
-                                    contentDescription = stringResource(R.string.card_action_delete),
-                                    modifier = Modifier.size(16.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+
+                    if (isSelectionMode) {
+                        Checkbox(
+                            checked = isSelected,
+                            onCheckedChange = null
+                        )
+                    } else {
+                        var showOverflowMenu by remember { mutableStateOf(false) }
+                        Box {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f)
+                            ) {
+                                IconButton(
+                                    onClick = { showOverflowMenu = true },
+                                    shapes = IconButtonDefaults.shapes(),
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = stringResource(R.string.card_action_more),
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                if (onSelect != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.card_action_select)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.CheckBox,
+                                                contentDescription = null
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onSelect()
+                                        }
+                                    )
+                                }
+                                if (document.syncStatus == SyncStatus.FAILED && onRetry != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.main_action_retry)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = null
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onRetry(document)
+                                        }
+                                    )
+                                }
+                                if ((document.syncStatus == SyncStatus.PROCESSING || document.syncStatus == SyncStatus.FAILED) &&
+                                    !document.sourceUrl.isNullOrBlank() &&
+                                    onOpenInBrowser != null
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.proc_action_open_browser)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Public,
+                                                contentDescription = null
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onOpenInBrowser(document)
+                                        }
+                                    )
+                                }
+                                if (document.syncStatus == SyncStatus.ARCHIVED && !document.sourceUrl.isNullOrBlank() && onResend != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.preview_action_resend)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.CloudUpload,
+                                                contentDescription = null
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onResend(document)
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.card_action_delete),
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Delete,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onDelete(document)
+                                    }
                                 )
                             }
                         }
@@ -299,34 +383,44 @@ fun DocumentCoverCard(
                 }
             }
 
-            // Layer 4 (Bottom Typography Overlay — Alignment.BottomStart, padding(12.dp))
+            // Dedicated Content Column below media
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(12.dp)
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
             ) {
                 Text(
                     text = document.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    fontFamily = if (document.type == DocumentType.BOOK) FontFamily.Serif else FontFamily.Default
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
-                if (!document.author.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = document.author,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                val formattedAuthor = remember(document.author, document.sourceUrl) {
+                    DomainHostUtils.formatAuthorWithHost(document.author, document.sourceUrl)
                 }
+                val supportingText = if (!formattedAuthor.isNullOrBlank()) {
+                    formattedAuthor
+                } else {
+                    val sizeFormatted = remember(document.fileSizeBytes, locale) {
+                        formatFileSize(document.fileSizeBytes, locale)
+                    }
+                    sizeFormatted
+                }
+                Text(
+                    text = supportingText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
                 if (document.syncStatus == SyncStatus.FAILED && !document.syncError.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = document.syncError,
                         style = MaterialTheme.typography.labelSmall,
@@ -335,15 +429,36 @@ fun DocumentCoverCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+
+                if (showDeleteButton && !isSelectionMode) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = { onDelete(document) },
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.card_action_delete),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
             }
 
-            // Layer 5 (Bottom-edge Material Design 3 sync progress bar)
-            CardUploadProgressBar(
-                uploadProgress = uploadProgress,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-            )
+            // Bottom-edge M3 sync progress bar
+            CardUploadProgressBar(uploadProgress = uploadProgress)
+        }
         }
     }
 }

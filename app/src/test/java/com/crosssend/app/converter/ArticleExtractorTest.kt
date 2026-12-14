@@ -617,5 +617,75 @@ class ArticleExtractorTest {
         assertTrue(!feedHtml.contains("file img"))
         assertTrue(!feedHtml.contains("rel img"))
     }
+
+    @Test
+    fun testIsArticleImageRejectsPxTrackingPixelsAndNewsletterTrackers() {
+        val extractor = ArticleExtractor()
+
+        val px1x1 = org.jsoup.Jsoup.parse("""<img src="https://cdn.example.com/photo.jpg" width="1px" height="1px" />""").selectFirst("img")!!
+        assertTrue(!extractor.isArticleImage("https://cdn.example.com/photo.jpg", px1x1))
+
+        val substackBeacon = org.jsoup.Jsoup.parse("""<img src="https://example.substack.com/o/abc123" />""").selectFirst("img")!!
+        assertTrue(!extractor.isArticleImage("https://example.substack.com/o/abc123", substackBeacon))
+
+        val mailchimpBeacon = org.jsoup.Jsoup.parse("""<img src="https://us1.list-manage.com/track/open.php?u=1&id=2" />""").selectFirst("img")!!
+        assertTrue(!extractor.isArticleImage("https://us1.list-manage.com/track/open.php?u=1&id=2", mailchimpBeacon))
+
+        val wpPixel = org.jsoup.Jsoup.parse("""<img src="https://pixel.wp.com/g.gif?v=ext" />""").selectFirst("img")!!
+        assertTrue(!extractor.isArticleImage("https://pixel.wp.com/g.gif?v=ext", wpPixel))
+
+        val fbPixel = org.jsoup.Jsoup.parse("""<img src="https://www.facebook.com/tr?id=123&ev=PageView" />""").selectFirst("img")!!
+        assertTrue(!extractor.isArticleImage("https://www.facebook.com/tr?id=123&ev=PageView", fbPixel))
+
+        val validImg = org.jsoup.Jsoup.parse("""<img src="https://cdn.example.com/hero.jpg" width="800px" height="600px" />""").selectFirst("img")!!
+        assertTrue(extractor.isArticleImage("https://cdn.example.com/hero.jpg", validImg))
+    }
+
+    @Test
+    fun testSameCookieDomainAndOriginPinning() {
+        assertTrue(ArticleExtractor.isSameCookieDomain("https://www.nytimes.com/2026/article", "https://nytimes.com/login"))
+        assertTrue(ArticleExtractor.isSameCookieDomain("https://www.nytimes.com/2026/article", "https://myaccount.nytimes.com/auth"))
+        assertTrue(!ArticleExtractor.isSameCookieDomain("https://www.nytimes.com/2026/article", "https://tracker.thirdparty.com/pixel"))
+        assertTrue(!ArticleExtractor.isSameCookieDomain("https://www.bbc.co.uk/news", "https://evil.co.uk/steal"))
+
+        assertTrue(ArticleExtractor.isSameOrigin("https://example.com/article", "https://example.com/iframe"))
+        assertTrue(!ArticleExtractor.isSameOrigin("https://example.com/article", "https://sub.example.com/iframe"))
+        assertTrue(!ArticleExtractor.isSameOrigin("https://example.com/article", "https://other.com/iframe"))
+    }
+
+    @Test
+    fun testVideoPosterHeroAndInlineFigureExtraction() = runBlocking {
+        val extractor = ArticleExtractor()
+        val html = """
+            <html>
+            <head><title>Video Hero Story</title></head>
+            <body>
+                <article>
+                    <h1>Video Hero Story</h1>
+                    <figure>
+                        <video autoplay loop muted poster="https://cdn.example.com/hero-poster.jpg">
+                            <source src="https://cdn.example.com/hero.mp4" type="video/mp4" />
+                        </video>
+                        <figcaption>Hero motion loop</figcaption>
+                    </figure>
+                    <p>This is a detailed first paragraph with enough narrative content so readability extraction keeps the article intact.</p>
+                    <figure>
+                        <video poster="https://cdn.example.com/inline-poster.jpg">
+                            <source src="https://cdn.example.com/inline.mp4" type="video/mp4" />
+                        </video>
+                        <figcaption>Inline clip</figcaption>
+                    </figure>
+                    <p>This is a detailed second paragraph with more context and analysis to complete the story cleanly.</p>
+                </article>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val article = extractor.extractFromHtml(html, "https://example.com/video-story")
+        assertEquals("https://cdn.example.com/hero-poster.jpg", article.leadImageUrl)
+        assertTrue(article.imageUrls.contains("https://cdn.example.com/inline-poster.jpg"))
+        assertTrue(article.contentHtml.contains("https://cdn.example.com/inline-poster.jpg"))
+        assertTrue(article.contentHtml.contains("Inline clip"))
+    }
 }
 

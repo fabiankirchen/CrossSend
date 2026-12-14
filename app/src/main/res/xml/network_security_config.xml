@@ -10,8 +10,6 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">local</domain>
         <domain includeSubdomains="false">192.168.4.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
     </domain-config>
 
     <!--
@@ -21,5 +19,9 @@
         External internet OkHttp clients strictly enforce HTTPS in CrossPointWifiManager.getInternetOkHttpClientBuilder().
     -->
     <base-config cleartextTrafficPermitted="true"
-        tools:ignore="InsecureBaseConfiguration" />
+        tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
 </network-security-config>

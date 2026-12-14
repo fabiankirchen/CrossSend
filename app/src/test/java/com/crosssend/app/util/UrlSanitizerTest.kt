@@ -22,11 +22,17 @@ class UrlSanitizerTest {
         assertTrue(UrlSanitizer.isTrackingParam("oly_anon_id"))
         assertTrue(UrlSanitizer.isTrackingParam("vero_id"))
         assertTrue(UrlSanitizer.isTrackingParam("_hsenc"))
+        assertTrue(UrlSanitizer.isTrackingParam("__hsfp"))
+        assertTrue(UrlSanitizer.isTrackingParam("__hssc"))
+        assertTrue(UrlSanitizer.isTrackingParam("__hstc"))
         assertTrue(UrlSanitizer.isTrackingParam("guce_referrer"))
 
         assertTrue(UrlSanitizer.isTrackingParam("fbclid"))
         assertTrue(UrlSanitizer.isTrackingParam("FbClId"))
         assertTrue(UrlSanitizer.isTrackingParam("gclid"))
+        assertTrue(UrlSanitizer.isTrackingParam("gad_source"))
+        assertTrue(UrlSanitizer.isTrackingParam("gad_campaignid"))
+        assertTrue(UrlSanitizer.isTrackingParam("srsltid"))
         assertTrue(UrlSanitizer.isTrackingParam("igshid"))
         assertTrue(UrlSanitizer.isTrackingParam("twclid"))
         assertTrue(UrlSanitizer.isTrackingParam("msclkid"))
@@ -137,5 +143,45 @@ class UrlSanitizerTest {
         assertEquals("", UrlSanitizer.stripTrackingParams("   \t\n  "))
         assertEquals("not a url", UrlSanitizer.stripTrackingParams("  not a url  "))
         assertEquals("ht!tp://broken", UrlSanitizer.stripTrackingParams("ht!tp://broken"))
+    }
+
+    @Test
+    fun extractClipboardWebUrl_normalizesValidExternalUrlsAndExtractsHost() {
+        assertEquals(
+            "https://www.example.com/news/story?id=7" to "example.com",
+            extractClipboardWebUrl("  http://www.example.com/news/story?id=7&utm_source=feed  ")
+        )
+        assertEquals(
+            "https://blog.example.org/post" to "blog.example.org",
+            extractClipboardWebUrl("Check this out: https://blog.example.org/post.")
+        )
+    }
+
+    @Test
+    fun extractClipboardWebUrl_respectsStripTrackingFlag() {
+        assertEquals(
+            "https://example.com/news/story?id=7&utm_source=feed&gad_source=1",
+            extractClipboardWebUrl(
+                "http://example.com/news/story?id=7&utm_source=feed&gad_source=1",
+                stripTracking = false
+            )?.first
+        )
+        assertEquals(
+            "https://example.com/news/story?id=7",
+            extractClipboardWebUrl(
+                "http://example.com/news/story?id=7&utm_source=feed&gad_source=1&srsltid=abc&__hstc=xyz",
+                stripTracking = true
+            )?.first
+        )
+    }
+
+    @Test
+    fun extractClipboardWebUrl_rejectsBlankPlainTextAndUnsafeUrls() {
+        assertEquals(null, extractClipboardWebUrl(null))
+        assertEquals(null, extractClipboardWebUrl("   "))
+        assertEquals(null, extractClipboardWebUrl("just some plain text without url"))
+        assertEquals(null, extractClipboardWebUrl("http://192.168.4.1/api/status"))
+        assertEquals(null, extractClipboardWebUrl("https://localhost:8080/test"))
+        assertEquals(null, extractClipboardWebUrl("javascript:alert(1)"))
     }
 }

@@ -10,11 +10,13 @@ import com.crosssend.app.data.model.SyncStatus
 @Entity(
     tableName = "documents",
     indices = [
-        Index("syncStatus"),
         Index("sourceUrl"),
         Index("fileName"),
         Index("remotePath"),
-        Index("type")
+        Index(value = ["syncStatus", "createdAt"]),
+        Index(value = ["type", "syncStatus", "createdAt"]),
+        Index(value = ["syncStatus", "archivedAt"]),
+        Index(value = ["renderMode"])
     ]
 )
 data class DocumentEntity(
@@ -34,5 +36,6 @@ data class DocumentEntity(
     val archivedAt: Long? = null,
     val excerpt: String? = null,
     val renderMode: RenderMode = RenderMode.READER,
-    val pendingDeleteRemotePath: String? = null
+    val pendingDeleteRemotePath: String? = null,
+    val addedAt: Long = System.currentTimeMillis()
 )

@@ -1,16 +1,20 @@
 package com.crosssend.app.data.model
 
+import androidx.annotation.StringRes
+import com.crosssend.app.R
+
 enum class DocumentType(val subfolder: String, val displayName: String) {
     ARTICLE("articles", "Articles"),
     BOOK("books", "Books"),
     TEXT("texts", "Notes"),
     SLEEP("sleep", "Sleep Screens");
 
-    fun localizedName(isDe: Boolean): String = when (this) {
-        ARTICLE -> if (isDe) "Artikel" else "Article"
-        BOOK -> if (isDe) "Buch" else "Book"
-        TEXT -> if (isDe) "Notiz" else "Note"
-        SLEEP -> if (isDe) "Sleepscreen" else "Sleep Screen"
+    @StringRes
+    fun labelResId(): Int = when (this) {
+        ARTICLE -> R.string.doc_type_article
+        BOOK -> R.string.doc_type_book
+        TEXT -> R.string.doc_type_note
+        SLEEP -> R.string.doc_type_sleep
     }
 }
 
@@ -20,6 +24,7 @@ enum class RenderMode {
 }
 
 enum class SyncStatus {
+    PROCESSING,
     PENDING_UPLOAD,
     SYNCED,
     PENDING_DELETE,

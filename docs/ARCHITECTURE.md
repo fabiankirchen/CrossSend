@@ -25,7 +25,7 @@ Entry point: `DocumentProcessor` (`app/src/main/java/com/crosssend/app/converter
 - **Dual-network management (`CrossPointWifiManager`)**:
   - Tracks active internet network vs. CrossPoint Wi-Fi network using `ConnectivityManager.NetworkCallback` + `ConcurrentHashMap` (does **not** use deprecated `connectivityManager.allNetworks`).
   - Supports **AP mode** (`192.168.4.1`, `crosspoint.local`) and **Home Wi-Fi / STA mode** (dynamic RFC1918 reader IP via UDP broadcast discovery on port `:8134`).
-  - **Automatic disconnect detection**: `lanMonitorCallback` clears AP/STA state immediately on Wi-Fi loss; a `12s` periodic reachability watchdog marks the reader disconnected after consecutive probe failures; `WebDavClient` and `CrossPointDeviceClient` call `reportDeviceUnreachable()` on network failure; `MainActivity.onResume()` triggers `verifyConnectionOnResume()`.
+  - **Automatic disconnect detection & pairing**: `lanMonitorCallback` clears AP/STA state immediately on Wi-Fi loss; a `15s` periodic reachability watchdog marks the reader disconnected after consecutive probe failures; `WebDavClient` and `CrossPointDeviceClient` call `reportDeviceUnreachable()` on network failure; `MainActivity.onResume()` triggers `verifyConnectionOnResume()`; unknown LAN readers discovered via UDP/NSD/mDNS require explicit user trust pairing (`pendingDiscoveredReader`) before syncing.
 - **Transfers (`WebDavClient`, `CrossPointDeviceClient`, `SyncManager`)**:
   - `WebDavClient` caches network-bound `OkHttpClient` instances for HTTP/WebDAV (`MKCOL`, `PUT`, `PROPFIND`, `DELETE`) and WebSocket uploads (port `81`), applying `sanitizeRemotePath(...)` consistently across all endpoints.
   - `SyncManager` exposes per-document `StateFlow` sync progress rendered by `DocumentCard` (`LinearWavyProgressIndicator`).
@@ -43,16 +43,11 @@ Room database in `app/src/main/java/com/crosssend/app/data/local/`:
 
 ---
 
-## 4. CrossPoint v2.0 Device Settings & SD Plugin System
+## 4. CrossPoint v2.0/v2.1 Device Settings & Web UI Sandbox
 
-Managed in `app/src/main/java/com/crosssend/app/ui/screens/CrossPointDeviceSettingsScreen.kt`:
+Managed in `app/src/main/java/com/crosssend/app/ui/screens/CrossPointDeviceSettingsScreen.kt`, `DeviceSdExplorerTab.kt`, and `DevicePluginSandbox.kt`:
 
-- **Native & Legacy Device Settings**: Communicates with CrossPoint firmware endpoints (`/api/settings`, `/api/status`, `/api/files`, `/sleep`) to configure reader preferences, sleep-screen 1-bit/24-bit BMPs, and file management.
-- **Plugin Catalog & Store**:
-  - Loads plugin metadata from catalog sources, highlights source hostname (`extractHost`) and third-party badges, prompts explicit confirmation before installing non-GitHub third-party plugins, and validates optional SHA-256 hashes before writing to SD card.
-  - Probes the active SD plugin root (`/plugins` vs. `/.crosspoint/plugins`) and loads installed plugins concurrently via Kotlin coroutines.
-- **Integrated Plugin WebView (`ScopedPluginJsBridge`)**:
-  - Exposes `window.CrossPoint` safely to local plugin UIs with JSON-quoted plugin identity (`folderName`).
-  - `writeFileEncoded` encodes text payloads in Base64 unconditionally on the JS side before decoding in Kotlin; legacy `writeFile` accepts UTF-8 directly.
-  - `resolveDeviceHttpUrlIfAllowed` supports both AP and STA Home Wi-Fi modes while pinning requests to the verified CrossPoint reader host/IP.
-  - `enqueueJob` locks `targetPlugin` strictly to `plugin.folderName`; `crypto` checks manifest `permissions`/`capabilities` (or explicit per-plugin user consent toggle).
+- **Native & Legacy Device Settings**: Communicates with CrossPoint firmware endpoints (`/api/settings`, `/api/status`, `/api/files`, `/api/fonts`, `/api/fonts/upload`) to configure reader preferences, sleep-screen 1-bit BMPs, vector fonts, and SD card file management.
+- **Integrated Device Web UI (`DeviceWebUiSubpage`)**:
+  - Hosts the reader's built-in web UI and `/plugins` hub inside a locked-down WebView without any `@JavascriptInterface`.
+  - Pins all HTTP/HTTPS navigations and subresources to the verified local CrossPoint reader origin and injects a strict `Content-Security-Policy` header on HTML responses.

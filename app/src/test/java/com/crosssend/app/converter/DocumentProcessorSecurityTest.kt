@@ -216,4 +216,164 @@ class DocumentProcessorSecurityTest {
         assertEquals(8_000, customA.connectTimeoutMillis)
         assertEquals(10_000, customA.readTimeoutMillis)
     }
+
+    @Test
+    fun `isSafeSharedUri helpers reject proc sys dev data and userId-prefixed own fileprovider`() {
+        val pkg = "com.crosssend.app"
+        val privateDirs = listOf(
+            "/data/user/0/$pkg",
+            "/data/user/0/$pkg/files",
+            "/data/user/0/$pkg/cache",
+            "/storage/emulated/0/Android/data/$pkg"
+        )
+        val externalRoots = listOf("/storage/emulated", "/storage", "/sdcard")
+
+        val procUri = java.net.URI.create("file:///proc/self/environ")
+        assertFalse(DocumentProcessor.isSafeSharedFilePath(procUri.path, pkg, privateDirs, externalRoots))
+        assertFalse(DocumentProcessor.isSafeSharedFilePath("/sys/kernel/debug", pkg, privateDirs, externalRoots))
+        assertFalse(DocumentProcessor.isSafeSharedFilePath("/dev/urandom", pkg, privateDirs, externalRoots))
+        assertFalse(DocumentProcessor.isSafeSharedFilePath("/data/local/tmp/x.epub", pkg, privateDirs, externalRoots))
+        assertFalse(DocumentProcessor.isSafeSharedFilePath("/etc/passwd", pkg, privateDirs, externalRoots))
+        assertFalse(DocumentProcessor.isSafeSharedFilePath("/storage/emulated/0/Android/data/$pkg/files/a.epub", pkg, privateDirs, externalRoots))
+        assertTrue(DocumentProcessor.isSafeSharedFilePath("/storage/emulated/0/Download/book.epub", pkg, privateDirs, externalRoots))
+
+        val userPrefixedOwnProvider = java.net.URI.create("content://0@com.crosssend.app.fileprovider/cache/secret.pdf")
+        assertFalse(DocumentProcessor.isSafeSharedContentAuthority(userPrefixedOwnProvider.authority, pkg))
+        assertFalse(DocumentProcessor.isSafeSharedContentAuthority("com.crosssend.app.fileprovider", pkg))
+        assertFalse(DocumentProcessor.isSafeSharedContentAuthority("10@COM.CROSSSEND.APP.FILEPROVIDER", pkg))
+        assertTrue(DocumentProcessor.isSafeSharedContentAuthority("0@com.android.providers.downloads.documents", pkg))
+        assertTrue(DocumentProcessor.isSafeSharedContentAuthority("com.android.externalstorage.documents", pkg))
+    }
+
+    @Test
+    fun `isSafeHttpsExternalUrl allows modern query characters while blocking obfuscated SSRF hosts`() {
+        assertTrue(EInkImageOptimizer.isSafeHttpsExternalUrl("https://cdn.privacy-mgmt.com/wrapper/v2/messages?env=prod&body={\"accountId\":7842}"))
+        assertTrue(EInkImageOptimizer.isSafeHttpsExternalUrl("https://fonts.googleapis.com/css2?family=Inter:wght@400;600|Lora"))
+        assertTrue(EInkImageOptimizer.isSafeHttpsExternalUrl("https://api.example.com/graphql?variables=[1,2,3]"))
+
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://0x7f000001/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://0177.0.0.1/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://2130706433/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://127.0.0.1/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[fc00::1]/secret"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://sub.localhost/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://192.0.0.1/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://198.18.0.1/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://240.0.0.1/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[64:ff9b::1]/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[::127.0.0.1]/admin"))
+        assertFalse(DocumentProcessor.isSafeSharedContentAuthority("", "com.crosssend.app"))
+        assertFalse(DocumentProcessor.isSafeSharedContentAuthority(null, "com.crosssend.app"))
+    }
+
+    @Test
+    fun `EpubBuilder rewriteAndSanitizeBodyDom enforces strict tag and attribute allowlist`() {
+        val builder = EpubBuilder()
+        val dirtyHtml = """
+            <p class="good bad!class" style="color:red" onclick="alert(1)">Hello <a href="https://example.com" target="_blank" download="x.apk">Link</a></p>
+            <template><script>alert(2)</script></template>
+            <svg><circle cx="1" cy="1" r="1"/></svg>
+            <math><mi>x</mi></math>
+            <textarea>secret</textarea>
+            <div poster="https://evil.com/x.jpg" srcset="https://evil.com/y.jpg">Text</div>
+        """.trimIndent()
+        val out = builder.rewriteAndSanitizeBodyDom(dirtyHtml, emptyList())
+        assertTrue(out.contains("class=\"good\""))
+        assertFalse(out.contains("bad!class"))
+        assertFalse(out.contains("style="))
+        assertFalse(out.contains("onclick"))
+        assertFalse(out.contains("target="))
+        assertFalse(out.contains("download="))
+        assertFalse(out.contains("<template"))
+        assertFalse(out.contains("<svg"))
+        assertFalse(out.contains("<math"))
+        assertFalse(out.contains("<textarea"))
+        assertFalse(out.contains("poster="))
+        assertFalse(out.contains("srcset="))
+    }
+
+    @Test
+    fun `buildReducedMobileUserAgentFromDefault strips PII while preserving Chrome major version`() {
+        val rawPixelUa =
+            "Mozilla/5.0 (Linux; Android 17; Pixel 10 Pro Build/BP2A.260105.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/145.0.7632.104 Mobile Safari/537.36"
+        val reduced = WebPageXtchRenderer.buildReducedMobileUserAgentFromDefault(rawPixelUa)
+        assertEquals(
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36",
+            reduced
+        )
+        assertFalse(reduced.contains("Pixel"))
+        assertFalse(reduced.contains("BP2A"))
+        assertFalse(reduced.contains("; wv"))
+
+        assertEquals(
+            WebPageXtchRenderer.MOBILE_USER_AGENT_PUBLIC,
+            WebPageXtchRenderer.buildReducedMobileUserAgentFromDefault(null)
+        )
+        assertEquals(
+            WebPageXtchRenderer.MOBILE_USER_AGENT_PUBLIC,
+            WebPageXtchRenderer.buildReducedMobileUserAgentFromDefault("invalid-ua")
+        )
+    }
+
+    @Test
+    fun `pixel-bomb guard, backslash-slash URI block, and IPv6 transition SSRF checks hold`() {
+        assertFalse(EInkImageOptimizer.isAllowedImageDimensions(65_000, 700))
+        assertFalse(EInkImageOptimizer.isAllowedImageDimensions(0, 100))
+        assertTrue(EInkImageOptimizer.isAllowedImageDimensions(1200, 1600))
+        assertTrue(EInkImageOptimizer.computeBoundedSampleSize(8000, 400, 480, 800) >= 4)
+
+        assertFalse(EInkImageOptimizer.isSafeHtmlUri("/\\evil.com", allowRelative = true))
+        assertTrue(EInkImageOptimizer.isSafeHtmlUri("/articles/1", allowRelative = true))
+
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[64:ff9b:1::1]/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[2002:7f00:0001::]/admin"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://[2001::1]/admin"))
+    }
+
+    @Test
+    fun `isSafeExternalImageUrl blocks trailing dot localhost and local suffixes`() {
+        assertFalse(EInkImageOptimizer.isSafeExternalImageUrl("https://localhost./admin"))
+        assertFalse(EInkImageOptimizer.isSafeExternalImageUrl("https://crosspoint.local./api/status"))
+        assertFalse(EInkImageOptimizer.isSafeExternalImageUrl("https://metadata.google.internal./computeMetadata/v1/"))
+        assertFalse(EInkImageOptimizer.isSafeHttpsExternalUrl("https://localhost./"))
+    }
+
+    @Test
+    fun `isSafeInetAddress blocks IPv4-compatible IPv6 high octets`() {
+        val compat128 = java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80.toByte()))
+        val compat255 = java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte()))
+        assertFalse(EInkImageOptimizer.isSafeInetAddress(compat128))
+        assertFalse(EInkImageOptimizer.isSafeInetAddress(compat255))
+    }
+
+    @Test
+    fun `SyncManifestCodec rejects root remotePath slash`() {
+        val json = """
+            {
+              "version": 1,
+              "updatedAt": 1700000000,
+              "entries": [
+                {"id": "1", "remotePath": "/", "type": "ARTICLE", "status": "ACTIVE"},
+                {"id": "2", "remotePath": "/crosssend/articles/valid.epub", "type": "ARTICLE", "status": "ACTIVE"}
+              ]
+            }
+        """.trimIndent()
+        val manifest = com.crosssend.app.sync.SyncManifestCodec.parse(json)
+        org.junit.Assert.assertNotNull(manifest)
+        assertEquals(1, manifest!!.entries.size)
+        assertEquals("/crosssend/articles/valid.epub", manifest.entries[0].remotePath)
+    }
+
+    @Test
+    fun `EpubBuilder strips HTML comments and normalizes sectioning tags`() {
+        val doc = EpubBuilder().rewriteAndSanitizeBodyDocument(
+            "<section><!-- double--dash comment --><p>Hello</p><time>2026</time></section>",
+            emptyList()
+        )
+        val html = doc.body().html()
+        assertFalse(html.contains("double--dash"))
+        assertFalse(html.contains("<section"))
+        assertFalse(html.contains("<time"))
+        assertTrue(html.contains("Hello"))
+    }
 }

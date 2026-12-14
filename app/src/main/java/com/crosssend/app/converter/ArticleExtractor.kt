@@ -5,6 +5,7 @@ import com.crosssend.app.util.SafeLogger
 import com.crosssend.app.util.UrlSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -46,17 +47,19 @@ class ArticleExtractor {
         data class Unauthorized(val code: Int) : FetchOutcome
     }
 
+    private val trackingPixelDetector by lazy { com.crosssend.app.network.RssFeedParser() }
+
     private fun getStatelessHttpClient(): OkHttpClient = EInkImageOptimizer.getSafeInternetClient(
         connectTimeoutSeconds = 20,
         readTimeoutSeconds = 25,
         followRedirects = true
     )
 
-    private fun getCookieHttpClient(): OkHttpClient = EInkImageOptimizer.getSafeInternetClient(
+    private fun getCookieHttpClient(initialUrl: String): OkHttpClient = EInkImageOptimizer.getSafeInternetClient(
         connectTimeoutSeconds = 20,
         readTimeoutSeconds = 25,
         followRedirects = true,
-        extraNetworkInterceptor = sameOriginCookieInterceptor
+        extraNetworkInterceptor = createSameOriginCookieInterceptor(initialUrl)
     )
 
     private fun hasCookiesForUrl(url: String): Boolean = try {
@@ -67,9 +70,9 @@ class ArticleExtractor {
 
     private fun buildArticleRequest(url: String): Request = Request.Builder()
         .url(url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36")
+        .header("User-Agent", EInkImageOptimizer.DEFAULT_BROWSER_USER_AGENT)
         .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9,de;q=0.8")
+        .header("Accept-Language", EInkImageOptimizer.DEFAULT_ACCEPT_LANGUAGE)
         .header("Upgrade-Insecure-Requests", "1")
         .build()
 
@@ -92,11 +95,19 @@ class ArticleExtractor {
         "Access denied (HTTP $code)"
     }
 
-    suspend fun extractFromUrl(url: String, stripTracking: Boolean = true): ExtractedArticle = withContext(Dispatchers.IO) {
-        extractFromUrlWithRaw(url, stripTracking).first
+    suspend fun extractFromUrl(
+        url: String,
+        stripTracking: Boolean = true,
+        allowCookies: Boolean = true
+    ): ExtractedArticle = withContext(Dispatchers.IO) {
+        extractFromUrlWithRaw(url, stripTracking = stripTracking, allowCookies = allowCookies).first
     }
 
-    suspend fun extractFromUrlWithRaw(url: String, stripTracking: Boolean = true): Pair<ExtractedArticle, String> = withContext(Dispatchers.IO) {
+    suspend fun extractFromUrlWithRaw(
+        url: String,
+        stripTracking: Boolean = true,
+        allowCookies: Boolean = true
+    ): Pair<ExtractedArticle, String> = withContext(Dispatchers.IO) {
         val targetUrl = if (stripTracking) UrlSanitizer.stripTrackingParams(url) else url.trim()
         require(EInkImageOptimizer.isSafeHttpsExternalUrl(targetUrl)) {
             if (Locale.getDefault().language == "de") {
@@ -109,9 +120,9 @@ class ArticleExtractor {
         var usedCookies = false
         var fetchResult = executeFetch(getStatelessHttpClient(), targetUrl)
         if (fetchResult is FetchOutcome.Unauthorized) {
-            if (hasCookiesForUrl(targetUrl)) {
+            if (allowCookies && hasCookiesForUrl(targetUrl)) {
                 usedCookies = true
-                fetchResult = executeFetch(getCookieHttpClient(), targetUrl)
+                fetchResult = executeFetch(getCookieHttpClient(targetUrl), targetUrl)
             }
             if (fetchResult is FetchOutcome.Unauthorized) {
                 throw PaywallOrLoginRequiredException(targetUrl, blockedMessage(fetchResult.code))
@@ -122,14 +133,20 @@ class ArticleExtractor {
         var doc = Jsoup.parse(success.html, success.effectiveUrl)
         var article = extractFromDocument(doc, success.effectiveUrl)
         if (article.wordCount < 100) {
-            article = tryFollowContentIframe(doc, success.effectiveUrl, article, useCookies = usedCookies)
+            article = tryFollowContentIframe(
+                doc,
+                success.effectiveUrl,
+                article,
+                useCookies = allowCookies && usedCookies,
+                initialArticleUrl = targetUrl
+            )
         }
 
         if (isPaywallDetected(doc, article.contentHtml, article.wordCount)) {
-            val cookieAvailable = hasCookiesForUrl(targetUrl) || hasCookiesForUrl(success.effectiveUrl)
+            val cookieAvailable = allowCookies && (hasCookiesForUrl(targetUrl) || hasCookiesForUrl(success.effectiveUrl))
             if (!usedCookies && cookieAvailable) {
                 usedCookies = true
-                val retryResult = executeFetch(getCookieHttpClient(), targetUrl)
+                val retryResult = executeFetch(getCookieHttpClient(targetUrl), targetUrl)
                 if (retryResult is FetchOutcome.Unauthorized) {
                     throw PaywallOrLoginRequiredException(targetUrl, blockedMessage(retryResult.code))
                 }
@@ -137,7 +154,13 @@ class ArticleExtractor {
                 doc = Jsoup.parse(success.html, success.effectiveUrl)
                 article = extractFromDocument(doc, success.effectiveUrl)
                 if (article.wordCount < 100) {
-                    article = tryFollowContentIframe(doc, success.effectiveUrl, article, useCookies = true)
+                    article = tryFollowContentIframe(
+                        doc,
+                        success.effectiveUrl,
+                        article,
+                        useCookies = true,
+                        initialArticleUrl = targetUrl
+                    )
                 }
             }
             if (isPaywallDetected(doc, article.contentHtml, article.wordCount)) {
@@ -152,7 +175,8 @@ class ArticleExtractor {
         doc: Document,
         baseUrl: String,
         currentArticle: ExtractedArticle,
-        useCookies: Boolean = false
+        useCookies: Boolean = false,
+        initialArticleUrl: String = baseUrl
     ): ExtractedArticle = withContext(Dispatchers.IO) {
         val nonContentHosts = listOf(
             "youtube.com", "youtu.be", "vimeo.com", "twitter.com", "x.com",
@@ -169,12 +193,17 @@ class ArticleExtractor {
         } ?: return@withContext currentArticle
 
         try {
-            val client = if (useCookies && hasCookiesForUrl(contentIframeUrl)) getCookieHttpClient() else getStatelessHttpClient()
+            val sameOrigin = isSameOrigin(initialArticleUrl, contentIframeUrl)
+            val client = if (useCookies && sameOrigin && hasCookiesForUrl(contentIframeUrl)) {
+                getCookieHttpClient(initialArticleUrl)
+            } else {
+                getStatelessHttpClient()
+            }
             val req = Request.Builder()
                 .url(contentIframeUrl)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36")
+                .header("User-Agent", EInkImageOptimizer.DEFAULT_BROWSER_USER_AGENT)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .header("Accept-Language", "en-US,en;q=0.9,de;q=0.8")
+                .header("Accept-Language", EInkImageOptimizer.DEFAULT_ACCEPT_LANGUAGE)
                 .build()
 
             val (iframeHtml, iframeEffectiveUrl) = client.newCall(req).execute().use { resp ->
@@ -204,6 +233,7 @@ class ArticleExtractor {
                 )
             }
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             SafeLogger.w(tag, "Failed to follow content iframe: ${SafeLogger.redactUrl(contentIframeUrl)}", e)
         }
 
@@ -242,10 +272,14 @@ class ArticleExtractor {
         return hasKeyword || hasPaywallElements
     }
 
-    suspend fun extractFromHtml(html: String, baseUrl: String): ExtractedArticle = withContext(Dispatchers.IO) {
+    suspend fun extractFromHtml(
+        html: String,
+        baseUrl: String,
+        allowIframeFollow: Boolean = false
+    ): ExtractedArticle = withContext(Dispatchers.IO) {
         val doc = Jsoup.parse(html, baseUrl)
         var article = extractFromDocument(doc, baseUrl)
-        if (article.wordCount < 100 && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
+        if (allowIframeFollow && article.wordCount < 100 && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
             article = tryFollowContentIframe(doc, baseUrl, article)
         }
         article
@@ -324,17 +358,33 @@ class ArticleExtractor {
         }
 
         // 4. Lead Image (Cover Image)
-        var leadImageUrl = doc.select("meta[property=og:image]").attr("content").ifBlank {
-            doc.select("meta[name=twitter:image]").attr("content")
-        }.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        fun isVideoMediaUrl(candidate: String): Boolean =
+            candidate.matches(Regex(".*\\.(?:mp4|webm|m3u8|mov)(?:$|[?#]).*", RegexOption.IGNORE_CASE))
+
+        var leadImageUrl = listOf(
+            doc.select("meta[property=og:image:secure_url]").attr("content"),
+            doc.select("meta[property=og:image]").attr("content"),
+            doc.select("meta[name=twitter:image]").attr("content"),
+            doc.select("meta[property=twitter:image]").attr("content")
+        ).map { it.trim() }
+            .firstOrNull { (it.startsWith("http://") || it.startsWith("https://")) && !isVideoMediaUrl(it) }
 
         if (leadImageUrl == null) {
             val candidateImg = doc.select("article figure img, main figure img, article img, main img, figure img").firstOrNull()
             if (candidateImg != null) {
                 val best = extractBestImageUrl(candidateImg)
-                if (best != null && isArticleImage(best, candidateImg)) {
+                if (best != null && !isVideoMediaUrl(best) && isArticleImage(best, candidateImg)) {
                     leadImageUrl = best
                 }
+            }
+        }
+        if (leadImageUrl == null) {
+            val candidateVideo = doc.select("article video[poster], main video[poster], figure video[poster], video[poster]").firstOrNull()
+            val posterUrl = candidateVideo?.let { vid ->
+                vid.absUrl("poster").ifBlank { vid.attr("poster").trim() }
+            }?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            if (posterUrl != null && !isVideoMediaUrl(posterUrl)) {
+                leadImageUrl = posterUrl
             }
         }
 
@@ -556,7 +606,7 @@ class ArticleExtractor {
         val processedElements = mutableSetOf<Element>()
         var narrativeParagraphsSeen = 0
 
-        val blockElements = target.select("h1, h2, h3, h4, h5, h6, p, blockquote, aside, [class*='pullquote'], [class*='callout'], ul, ol, figure, img, pre")
+        val blockElements = target.select("h1, h2, h3, h4, h5, h6, p, blockquote, aside, [class*='pullquote'], [class*='callout'], ul, ol, figure, img, video[poster], pre")
 
         for (el in blockElements) {
             if (processedElements.contains(el)) continue
@@ -580,6 +630,39 @@ class ArticleExtractor {
                                 val capHtml = if (caption.isNotBlank()) "\n<p><em>${escapeHtml(caption)}</em></p>" else ""
                                 extractedBlocks.add("<p><img src=\"$safeUrl\" alt=\"$alt\" /></p>$capHtml")
                             }
+                        }
+                    } else {
+                        val videoPoster = el.select("video[poster]").first()
+                        val posterUrl = videoPoster?.let { vid ->
+                            vid.absUrl("poster").ifBlank { vid.attr("poster").trim() }
+                        }?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                        if (posterUrl != null) {
+                            val canUrl = canonicalImageUrl(posterUrl)
+                            if (!seenCanonicalImageUrls.contains(canUrl)) {
+                                seenCanonicalImageUrls.add(canUrl)
+                                inlineImageUrls.add(posterUrl)
+                                val safeUrl = escapeHtml(posterUrl)
+                                val defaultAlt = if (java.util.Locale.getDefault().language == "de") "Abbildung" else "Figure"
+                                val alt = escapeHtml(videoPoster.attr("aria-label").ifBlank { defaultAlt })
+                                val capHtml = if (caption.isNotBlank()) "\n<p><em>${escapeHtml(caption)}</em></p>" else ""
+                                extractedBlocks.add("<p><img src=\"$safeUrl\" alt=\"$alt\" /></p>$capHtml")
+                            }
+                        }
+                    }
+                }
+                "video" -> {
+                    processedElements.add(el)
+                    val posterUrl = el.absUrl("poster").ifBlank { el.attr("poster").trim() }
+                        .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                    if (posterUrl != null) {
+                        val canUrl = canonicalImageUrl(posterUrl)
+                        if (!seenCanonicalImageUrls.contains(canUrl)) {
+                            seenCanonicalImageUrls.add(canUrl)
+                            inlineImageUrls.add(posterUrl)
+                            val safeUrl = escapeHtml(posterUrl)
+                            val defaultAlt = if (java.util.Locale.getDefault().language == "de") "Abbildung" else "Figure"
+                            val alt = escapeHtml(el.attr("aria-label").ifBlank { defaultAlt })
+                            extractedBlocks.add("<p><img src=\"$safeUrl\" alt=\"$alt\" /></p>")
                         }
                     }
                 }
@@ -783,7 +866,16 @@ class ArticleExtractor {
     private fun sanitizeInlineFormatting(element: Element): String {
         val allowedTags = setOf("strong", "b", "em", "i", "code", "a", "del", "s", "mark", "sub", "sup")
         val clone = element.clone()
-        clone.select("img, script, style, noscript, iframe, object, embed, form, input, button").remove()
+        clone.select(EInkImageOptimizer.UNSAFE_HTML_ELEMENTS_SELECTOR).remove()
+        clone.traverse(object : org.jsoup.select.NodeVisitor {
+            val comments = mutableListOf<org.jsoup.nodes.Comment>()
+            override fun head(node: org.jsoup.nodes.Node, depth: Int) {
+                if (node is org.jsoup.nodes.Comment) comments.add(node)
+            }
+            override fun tail(node: org.jsoup.nodes.Node, depth: Int) {
+                if (depth == 0) comments.forEach { it.remove() }
+            }
+        })
 
         for (child in clone.allElements) {
             if (child == clone) continue
@@ -793,7 +885,7 @@ class ArticleExtractor {
             for (attr in child.attributes()) {
                 val keyLower = attr.key.lowercase(Locale.ROOT)
                 if (tagLower == "a" && keyLower == "href" && EInkImageOptimizer.isSafeHtmlUri(attr.value, allowRelative = true)) {
-                    sanitizedHref = UrlSanitizer.stripTrackingParams(attr.value.trim())
+                    sanitizedHref = UrlSanitizer.stripTrackingParams(EInkImageOptimizer.sanitizeHtmlUriValue(attr.value))
                 } else {
                     // Strict attribute allowlist: strip style, class, id, on*, ping, data-*, etc.
                     attrsToRemove.add(attr.key)
@@ -854,15 +946,18 @@ class ArticleExtractor {
         return url.substringBefore('?').substringBefore('#').trim()
     }
 
-    private fun isArticleImage(url: String, img: Element): Boolean {
-        val lower = url.lowercase()
+    internal fun isArticleImage(url: String, img: Element): Boolean {
+        if (trackingPixelDetector.isTrackingPixel(url, img)) {
+            return false
+        }
+        val lower = url.lowercase(Locale.ROOT)
         if (lower.contains("google-analytics") || lower.contains("author_profile") ||
             lower.contains("avatar") || lower.contains("favicon") || lower.contains("1x1") ||
             lower.contains("icon") || lower.contains("logo") || lower.contains("w_140,h_140")) {
             return false
         }
-        val width = img.attr("width").toIntOrNull() ?: 0
-        val height = img.attr("height").toIntOrNull() ?: 0
+        val width = img.attr("width").trim().lowercase(Locale.ROOT).removeSuffix("px").trim().toIntOrNull() ?: 0
+        val height = img.attr("height").trim().lowercase(Locale.ROOT).removeSuffix("px").trim().toIntOrNull() ?: 0
         if ((width in 1..150 && height in 1..150) || (width in 1..50) || (height in 1..50)) {
             return false
         }
@@ -966,17 +1061,39 @@ class ArticleExtractor {
     }
 
     companion object {
-        private val sameOriginCookieInterceptor = okhttp3.Interceptor { chain ->
-            val req = chain.request()
-            val reqBuilder = req.newBuilder().removeHeader("Cookie")
-            try {
-                val storedCookies = CookieManager.getInstance().getCookie(req.url.toString())
-                if (!storedCookies.isNullOrBlank()) {
-                    reqBuilder.header("Cookie", storedCookies)
-                }
-            } catch (_: Throwable) {}
-            chain.proceed(reqBuilder.build())
+        internal fun isSameOrigin(urlA: String, urlB: String): Boolean {
+            val a = urlA.toHttpUrlOrNull() ?: return false
+            val b = urlB.toHttpUrlOrNull() ?: return false
+            return a.scheme.equals(b.scheme, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                a.port == b.port
         }
+
+        internal fun isSameCookieDomain(initialUrl: String, requestUrl: String): Boolean {
+            val initialHttpUrl = initialUrl.toHttpUrlOrNull() ?: return false
+            val requestHttpUrl = requestUrl.toHttpUrlOrNull() ?: return false
+            val initialHost = initialHttpUrl.host.lowercase(Locale.ROOT)
+            val requestHost = requestHttpUrl.host.lowercase(Locale.ROOT)
+            if (initialHost == requestHost) return true
+            val initialDomain = initialHttpUrl.topPrivateDomain()?.lowercase(Locale.ROOT)
+            val requestDomain = requestHttpUrl.topPrivateDomain()?.lowercase(Locale.ROOT)
+            return initialDomain != null && initialDomain == requestDomain
+        }
+
+        internal fun createSameOriginCookieInterceptor(initialUrl: String): okhttp3.Interceptor =
+            okhttp3.Interceptor { chain ->
+                val req = chain.request()
+                val reqBuilder = req.newBuilder().removeHeader("Cookie")
+                if (isSameCookieDomain(initialUrl, req.url.toString())) {
+                    try {
+                        val storedCookies = CookieManager.getInstance().getCookie(req.url.toString())
+                        if (!storedCookies.isNullOrBlank()) {
+                            reqBuilder.header("Cookie", storedCookies)
+                        }
+                    } catch (_: Throwable) {}
+                }
+                chain.proceed(reqBuilder.build())
+            }
 
         val GENERIC_TITLES = setOf(
             "web", "webversion", "web-version", "web version", "web-artikel", "web artikel",

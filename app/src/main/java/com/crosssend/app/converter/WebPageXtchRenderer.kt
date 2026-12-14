@@ -21,6 +21,9 @@ import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -35,20 +38,27 @@ import androidx.core.net.toUri
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.util.DateUtils
 import com.crosssend.app.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -60,13 +70,28 @@ data class XtchRenderResult(
     val excerpt: String?,
     val colorCoverFile: File?,
     val leadImageUrl: String? = null,
-    val publishedDate: Date? = null
+    val publishedDate: Date? = null,
+    val author: String? = null
 )
+
+internal enum class BoxKind {
+    TEXT_LINE,
+    HARD_MEDIA,
+    SOFT_CONTAINER,
+    HEADING_KEEP,
+    WIDOW_ORPHAN
+}
 
 internal data class LayoutBox(
     val top: Int,
     val bottom: Int,
-    val isKeepBlock: Boolean = false
+    val isKeepBlock: Boolean = false,
+    val isSoftKeepBlock: Boolean = false,
+    val kind: BoxKind = when {
+        !isKeepBlock -> BoxKind.TEXT_LINE
+        isSoftKeepBlock -> BoxKind.SOFT_CONTAINER
+        else -> BoxKind.HARD_MEDIA
+    }
 )
 
 internal data class BgLayer(
@@ -95,12 +120,50 @@ object WebPageXtchRenderer {
     private const val CSS_MOBILE_WIDTH = 360f
     private const val MIN_MOBILE_CSS_WIDTH = 320f
     private const val MAX_MOBILE_CSS_WIDTH = 480f
-    private const val MOBILE_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    private val CHROME_MAJOR_REGEX = Regex("""Chrome/(\d+)""")
+    const val MOBILE_USER_AGENT_PUBLIC =
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    @Volatile
+    private var cachedMobileUserAgent: String? = null
+
+    internal fun buildReducedMobileUserAgentFromDefault(defaultUa: String?): String {
+        val major = defaultUa
+            ?.let { CHROME_MAJOR_REGEX.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+            ?.takeIf { it in 90..999 }
+            ?: return MOBILE_USER_AGENT_PUBLIC
+        return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Mobile Safari/537.36"
+    }
+
+    fun buildMobileUserAgent(context: Context): String {
+        cachedMobileUserAgent?.let { return it }
+        val defaultUa = try {
+            WebSettings.getDefaultUserAgent(context)
+        } catch (_: Throwable) {
+            null
+        }
+        val reduced = buildReducedMobileUserAgentFromDefault(defaultUa)
+        cachedMobileUserAgent = reduced
+        return reduced
+    }
     private const val PREF_WEB_ZOOM = "xtch_web_zoom_percent"
     private const val PREF_LIGHTEN_DARK = "xtch_lighten_dark_pages"
     private const val PREF_SHOW_PAGE_NUMBERS = "xtch_show_page_numbers"
+    private const val PREF_XTCH_FOOTER_STYLE = "xtch_footer_style"
     private const val PREF_WEB_COLOR_SCHEME = "xtch_web_color_scheme"
+    private val renderMutex = Mutex()
+
+    enum class XtchFooterStyle(val prefValue: String) {
+        OFF("off"),
+        PROGRESS_BAR("progress_bar"),
+        PAGE_NUMBERS("page_numbers"),
+        BOTH("both");
+
+        companion object {
+            fun fromPrefValue(value: String?): XtchFooterStyle? =
+                entries.firstOrNull { it.prefValue.equals(value, ignoreCase = true) }
+        }
+    }
 
     enum class WebColorScheme(val prefValue: String) {
         LIGHT("light"),
@@ -110,6 +173,26 @@ object WebPageXtchRenderer {
             fun fromPrefValue(value: String?): WebColorScheme =
                 entries.firstOrNull { it.prefValue.equals(value, ignoreCase = true) } ?: LIGHT
         }
+    }
+
+    internal fun computeContentCropWidth(
+        viewW: Int,
+        actualCssW: Int,
+        cssW: Int,
+        cssToViewScale: Float,
+        measuredDpr: Float
+    ): Int {
+        if (viewW <= 0 || measuredDpr <= 0.5f || actualCssW !in 180..(cssW + 24)) {
+            return viewW
+        }
+        val rawRight = (actualCssW * cssToViewScale).roundToInt()
+        val minCrop = (viewW * 0.45f).roundToInt()
+        val maxCrop = (viewW * 0.97f).roundToInt()
+        return if (rawRight in minCrop until maxCrop) rawRight else viewW
+    }
+
+    private val FOOTER_BOLD_TYPEFACE: android.graphics.Typeface by lazy {
+        android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
     }
 
     internal data class ZoomViewportConfig(
@@ -154,16 +237,31 @@ object WebPageXtchRenderer {
             }
     }
 
+    fun getFooterStyle(context: Context): XtchFooterStyle {
+        val prefs = context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString(PREF_XTCH_FOOTER_STYLE, null)
+        XtchFooterStyle.fromPrefValue(raw)?.let { return it }
+        return if (prefs.getBoolean(PREF_SHOW_PAGE_NUMBERS, false)) {
+            XtchFooterStyle.PROGRESS_BAR
+        } else {
+            XtchFooterStyle.OFF
+        }
+    }
+
+    fun setFooterStyle(context: Context, style: XtchFooterStyle) {
+        context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+            .edit {
+                putString(PREF_XTCH_FOOTER_STYLE, style.prefValue)
+                putBoolean(PREF_SHOW_PAGE_NUMBERS, style != XtchFooterStyle.OFF)
+            }
+    }
+
     fun isPageNumbersEnabled(context: Context): Boolean {
-        return context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
-            .getBoolean(PREF_SHOW_PAGE_NUMBERS, false)
+        return getFooterStyle(context) != XtchFooterStyle.OFF
     }
 
     fun setPageNumbersEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
-            .edit {
-                putBoolean(PREF_SHOW_PAGE_NUMBERS, enabled)
-            }
+        setFooterStyle(context, if (enabled) XtchFooterStyle.PROGRESS_BAR else XtchFooterStyle.OFF)
     }
 
     fun getWebColorScheme(context: Context): WebColorScheme {
@@ -214,30 +312,38 @@ object WebPageXtchRenderer {
         url: String,
         outputFile: File,
         title: String,
-        author: String?
+        author: String?,
+        existingCoverFile: File? = null
     ): XtchRenderResult? {
-        require(EInkImageOptimizer.isSafeHttpsExternalUrl(url)) {
-            "Blocked unsafe URL for XTCH render: ${com.crosssend.app.util.SafeLogger.redactUrl(url)}"
+        val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(
+            url,
+            stripTracking = CrossSendApp.instance.settingsRepository.settings.value.stripTrackingParams
+        )
+        require(EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedUrl)) {
+            "Blocked unsafe URL for XTCH render: ${com.crosssend.app.util.SafeLogger.redactUrl(normalizedUrl)}"
         }
+        return renderMutex.withLock {
         val (targetW, targetH) = EInkImageOptimizer.getTargetScreenDimensions(context)
         val zoomPercent = getWebZoomPercent(context)
         val zoomConfig = computeZoomViewportConfig(zoomPercent)
         val lightenDark = isLightenDarkPagesEnabled(context)
-        val showPageNumbers = isPageNumbersEnabled(context)
+        val footerStyle = getFooterStyle(context)
+        val showFooter = footerStyle != XtchFooterStyle.OFF
         val webColorScheme = getWebColorScheme(context)
         val useDarkWebMode = webColorScheme == WebColorScheme.DARK
         val effectiveLightenDark = if (useDarkWebMode) false else lightenDark
         val pageBaseColor = if (useDarkWebMode) Color.BLACK else Color.WHITE
         val topMarginTargetPx = (targetH * 0.0225f).roundToInt().coerceIn(8, 24)
-        val bottomMarginTargetPx = if (showPageNumbers) {
-            (targetH * 0.032f).roundToInt().coerceIn(22, 32)
-        } else {
-            (targetH * 0.0175f).roundToInt().coerceIn(6, 20)
+        val bottomMarginTargetPx = when (footerStyle) {
+            XtchFooterStyle.OFF -> (targetH * 0.0175f).roundToInt().coerceIn(6, 20)
+            XtchFooterStyle.PROGRESS_BAR -> (targetH * 0.024f).roundToInt().coerceIn(18, 26)
+            XtchFooterStyle.PAGE_NUMBERS,
+            XtchFooterStyle.BOTH -> (targetH * 0.036f).roundToInt().coerceIn(28, 38)
         }
         val usableTargetH = (targetH - topMarginTargetPx - bottomMarginTargetPx).coerceAtLeast(100)
         val deviceFallbackLang = java.util.Locale.getDefault().language.ifBlank { "en" }
 
-        val parsedHost = url.toUri().host.orEmpty()
+        val parsedHost = normalizedUrl.toUri().host.orEmpty()
         withContext(Dispatchers.IO) {
             if (parsedHost.isNotBlank()) {
                 EInkImageOptimizer.ssrfSafeDns.lookup(parsedHost)
@@ -251,12 +357,20 @@ object WebPageXtchRenderer {
         var pageTitle: String? = null
         var excerpt: String? = null
         var leadImageUrl: String? = null
+        var leadImageDataUrl: String? = null
+        var heroFallbackCoverFile: File? = null
         var publishedDate: Date? = null
+        var extractedAuthor: String? = null
 
         try {
-            val rendered = withContext(Dispatchers.Main) {
-            val activeActivity = CrossSendApp.instance.currentActivityRef?.get()?.takeIf {
-                !it.isFinishing && !it.isDestroyed
+            val rendered = withTimeoutOrNull(75_000L) {
+                withContext(Dispatchers.Main) {
+            val activeActivity = if (CrossSendApp.instance.isAppInForeground) {
+                CrossSendApp.instance.currentActivityRef?.get()?.takeIf {
+                    !it.isFinishing && !it.isDestroyed
+                }
+            } else {
+                null
             }
             val decorView = activeActivity?.window?.decorView as? ViewGroup
             val hostContext = activeActivity ?: context.applicationContext
@@ -302,7 +416,10 @@ object WebPageXtchRenderer {
                         loadWithOverviewMode = false
                         textZoom = zoomConfig.textZoomPercent
                         cacheMode = WebSettings.LOAD_DEFAULT
-                        userAgentString = MOBILE_USER_AGENT
+                        setGeolocationEnabled(false)
+                        safeBrowsingEnabled = true
+                        userAgentString = buildMobileUserAgent(wvContext)
+                        mediaPlaybackRequiresUserGesture = false
                         applyWebViewColorScheme(this, useDarkWebMode)
                     }
                     onResume()
@@ -315,11 +432,15 @@ object WebPageXtchRenderer {
                 dpi: Int,
                 usePresentationContextForWebView: Boolean
             ): Boolean {
+                var localReader: ImageReader? = null
+                var localVd: VirtualDisplay? = null
+                var localPres: Presentation? = null
+                var localWv: WebView? = null
                 return try {
                     val dm = hostContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                         ?: return false
-                    val reader = ImageReader.newInstance(widthPx, heightPx, PixelFormat.RGBA_8888, 3)
-                    reader.setOnImageAvailableListener({ r ->
+                    localReader = ImageReader.newInstance(widthPx, heightPx, PixelFormat.RGBA_8888, 2)
+                    localReader.setOnImageAvailableListener({ r ->
                         if (frameSignal.get() != null) {
                             frameSignal.getAndSet(null)?.complete(Unit)
                         } else {
@@ -329,12 +450,12 @@ object WebPageXtchRenderer {
                             } catch (_: Exception) {}
                         }
                     }, Handler(Looper.getMainLooper()))
-                    val vd = dm.createVirtualDisplay(
+                    localVd = dm.createVirtualDisplay(
                         "CrossSendXtchRender",
                         widthPx,
                         heightPx,
                         dpi,
-                        reader.surface,
+                        localReader.surface,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     )
                     val presentationThemeRes = if (useDarkWebMode) {
@@ -342,25 +463,31 @@ object WebPageXtchRenderer {
                     } else {
                         android.R.style.Theme_Material_Light_NoActionBar
                     }
-                    val pres = Presentation(hostContext, vd.display, presentationThemeRes)
-                    val wv = createConfiguredWebView(if (usePresentationContextForWebView) pres.context else hostContext)
-                    val root = FrameLayout(pres.context).apply {
+                    localPres = Presentation(hostContext, localVd.display, presentationThemeRes)
+                    localWv = createConfiguredWebView(if (usePresentationContextForWebView) localPres.context else hostContext)
+                    val root = FrameLayout(localPres.context).apply {
                         setBackgroundColor(pageBaseColor)
-                        addView(wv, FrameLayout.LayoutParams(widthPx, heightPx))
+                        addView(localWv, FrameLayout.LayoutParams(widthPx, heightPx))
                     }
-                    pres.setContentView(root)
-                    pres.show()
-                    imageReader = reader
-                    virtualDisplay = vd
-                    presentation = pres
-                    webView = wv
+                    localPres.setContentView(root)
+                    localPres.show()
+                    imageReader = localReader
+                    virtualDisplay = localVd
+                    presentation = localPres
+                    webView = localWv
                     true
                 } catch (t: Throwable) {
                     SafeLogger.w(TAG, "VirtualDisplay setup failed (${widthPx}x$heightPx @ ${dpi}dpi)", t)
-                    try { webView?.destroy() } catch (_: Exception) {}
-                    try { presentation?.dismiss() } catch (_: Exception) {}
-                    try { virtualDisplay?.release() } catch (_: Exception) {}
-                    try { imageReader?.close() } catch (_: Exception) {}
+                    try {
+                        localWv?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                    } catch (_: Exception) {}
+                    try { localPres?.dismiss() } catch (_: Exception) {}
+                    try {
+                        localWv?.stopLoading()
+                        localWv?.destroy()
+                    } catch (_: Exception) {}
+                    try { localVd?.release() } catch (_: Exception) {}
+                    try { localReader?.close() } catch (_: Exception) {}
                     webView = null
                     presentation = null
                     virtualDisplay = null
@@ -371,8 +498,11 @@ object WebPageXtchRenderer {
 
             fun releaseVirtualDisplayAndWebView() {
                 try { webView?.stopLoading() } catch (_: Exception) {}
-                try { webView?.destroy() } catch (_: Exception) {}
+                try {
+                    webView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                } catch (_: Exception) {}
                 try { presentation?.dismiss() } catch (_: Exception) {}
+                try { webView?.destroy() } catch (_: Exception) {}
                 try { virtualDisplay?.release() } catch (_: Exception) {}
                 try { imageReader?.close() } catch (_: Exception) {}
                 webView = null
@@ -419,7 +549,10 @@ object WebPageXtchRenderer {
                         (actualInnerW <= 0 || actualInnerW in (cssW - 4)..(cssW + 4))
 
                     if (!honoredVirtualDensity) {
-                        val effectiveDensity = if (actualDpr > 0.5f) actualDpr else metrics.density.coerceAtLeast(1f)
+                        val effectiveDensity = minOf(
+                            if (actualDpr > 0.5f) actualDpr else metrics.density.coerceAtLeast(1f),
+                            3.0f
+                        )
                         val effectiveDpi = (effectiveDensity * 160f).roundToInt().coerceAtLeast(160)
                         SafeLogger.d(
                             TAG,
@@ -468,7 +601,21 @@ object WebPageXtchRenderer {
 
                 val pageLoaded = CompletableDeferred<Boolean>()
                 val currentProgress = AtomicInteger(0)
+                val renderProcessGone = AtomicBoolean(false)
+                val dnsNegativeCache = ConcurrentHashMap<String, Long>()
+                val dnsNegativeTtlMs = 15_000L
                 activeWebView.webChromeClient = object : WebChromeClient() {
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        request?.deny()
+                    }
+
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String?,
+                        callback: GeolocationPermissions.Callback?
+                    ) {
+                        callback?.invoke(origin, false, false)
+                    }
+
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                         currentProgress.set(newProgress)
                         val curUrl = view?.url
@@ -478,6 +625,9 @@ object WebPageXtchRenderer {
                     }
                 }
                 activeWebView.webViewClient = object : WebViewClient() {
+                    private val dnsPositiveCache = ConcurrentHashMap<String, Long>()
+                    private val dnsPositiveTtlMs = 15_000L
+
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val reqUrl = request?.url?.toString() ?: return true
                         return !EInkImageOptimizer.isSafeHttpsExternalUrl(reqUrl)
@@ -485,48 +635,103 @@ object WebPageXtchRenderer {
 
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val reqUri = request?.url ?: return forbiddenResponse()
-                        val scheme = reqUri.scheme?.lowercase() ?: return forbiddenResponse()
-                        if (scheme == "data" || scheme == "blob") return null
+                        val scheme = reqUri.scheme?.lowercase(Locale.ROOT) ?: return forbiddenResponse()
                         val reqUrlStr = reqUri.toString()
+                        if (scheme == "data" || scheme == "blob" || reqUrlStr == "about:blank") {
+                            return null
+                        }
                         if (!EInkImageOptimizer.isSafeHttpsExternalUrl(reqUrlStr)) {
+                            SafeLogger.w(TAG, "Blocked unsafe subresource: ${SafeLogger.redactUrl(reqUrlStr)}")
                             return forbiddenResponse()
                         }
                         val host = reqUri.host ?: return forbiddenResponse()
                         if (isTrackerHost(host)) {
                             return emptyNoContentResponse()
                         }
+                        val nowMs = System.currentTimeMillis()
+                        val blockedAt = dnsNegativeCache[host]
+                        if (blockedAt != null && nowMs - blockedAt <= dnsNegativeTtlMs) {
+                            return forbiddenResponse()
+                        }
+                        val allowedAt = dnsPositiveCache[host]
+                        if (allowedAt != null && nowMs - allowedAt <= dnsPositiveTtlMs) {
+                            return null
+                        }
                         return try {
                             EInkImageOptimizer.ssrfSafeDns.lookup(host)
+                            dnsPositiveCache[host] = nowMs
                             null
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            dnsNegativeCache[host] = nowMs
+                            SafeLogger.w(TAG, "Blocked DNS for host=${SafeLogger.redactHost(host)}", e)
                             forbiddenResponse()
                         }
                     }
 
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        view?.evaluateJavascript(
+                            "(function(){try{window.WebSocket=function(){throw new Error('Blocked');};" +
+                                "window.RTCPeerConnection=function(){throw new Error('Blocked');};" +
+                                "window.webkitRTCPeerConnection=window.RTCPeerConnection;}catch(e){}})();",
+                            null
+                        )
+                    }
+
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                        if (loadedUrl != null && loadedUrl != "about:blank" && currentProgress.get() >= 80 && !pageLoaded.isCompleted) {
+                        if (loadedUrl != null && loadedUrl != "about:blank" && currentProgress.get() >= 50 && !pageLoaded.isCompleted) {
                             pageLoaded.complete(true)
                         }
                     }
+
+                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                        SafeLogger.w(TAG, "WebView render process gone (didCrash=${detail?.didCrash()}); aborting render")
+                        renderProcessGone.set(true)
+                        if (!pageLoaded.isCompleted) {
+                            pageLoaded.complete(false)
+                        }
+                        return true
+                    }
                 }
 
-                val safeHost = url.toUri().host ?: "(unknown)"
+                val safeHost = normalizedUrl.toUri().host ?: "(unknown)"
+                val isDetachedMode = renderContextMode == "detached"
                 SafeLogger.d(TAG, "Loading page ($renderContextMode, ${viewW}x$viewH px, target ${targetW}x$targetH) from host=$safeHost")
-                activeWebView.loadUrl(url)
-                withTimeoutOrNull(18_000L) { pageLoaded.await() }
+                activeWebView.settings.useWideViewPort = true
+                activeWebView.settings.loadWithOverviewMode = false
+                activeWebView.loadUrl(normalizedUrl)
+                val loadedOk = withTimeoutOrNull(18_000L) { pageLoaded.await() }
+                if (renderProcessGone.get() || loadedOk == false) {
+                    return@withContext false
+                }
                 evaluateJsString(
                     activeWebView,
-                    buildPreparePageJs(cssW, cssH, effectiveLightenDark, deviceFallbackLang, darkMode = useDarkWebMode)
+                    buildPreparePageJs(cssW, cssH, effectiveLightenDark, deviceFallbackLang, darkMode = useDarkWebMode, freezeMedia = false)
                 )
-                awaitAnimationFrames(activeWebView)
-                waitForWebAssets(activeWebView)
+                awaitAnimationFrames(activeWebView, isDetachedMode)
+                waitForWebAssets(activeWebView, isAborted = { renderProcessGone.get() })
+                if (renderProcessGone.get()) {
+                    return@withContext false
+                }
                 evaluateJsString(
                     activeWebView,
-                    buildPreparePageJs(cssW, cssH, effectiveLightenDark, deviceFallbackLang, darkMode = useDarkWebMode)
+                    buildPreparePageJs(cssW, cssH, effectiveLightenDark, deviceFallbackLang, darkMode = useDarkWebMode, freezeMedia = true)
                 )
-                awaitAnimationFrames(activeWebView)
-                awaitVisualState(activeWebView)
-                delay(300L)
+                if (waitForFrozenVideoImages(activeWebView, isAborted = { renderProcessGone.get() })) {
+                    if (renderProcessGone.get()) {
+                        return@withContext false
+                    }
+                    evaluateJsString(
+                        activeWebView,
+                        buildPreparePageJs(cssW, cssH, effectiveLightenDark, deviceFallbackLang, darkMode = useDarkWebMode, freezeMedia = true)
+                    )
+                }
+                awaitAnimationFrames(activeWebView, isDetachedMode)
+                awaitVisualState(activeWebView, isDetachedMode)
+                delay(240L)
+                if (renderProcessGone.get()) {
+                    return@withContext false
+                }
 
                 val layoutJsonStr = evaluateJsString(
                     activeWebView,
@@ -544,79 +749,99 @@ object WebPageXtchRenderer {
                 var layoutPlan: PageLayoutPlan? = null
                 val staticCuts = mutableListOf<Pair<Int, Int>>()
                 if (!layoutJsonStr.isNullOrBlank()) {
-                    try {
-                        val json = JSONObject(layoutJsonStr)
-                        pageTitle = json.optString("title").takeIf { it.isNotBlank() }
-                        excerpt = json.optString("excerpt").takeIf { it.isNotBlank() }
-                        leadImageUrl = json.optString("leadImage")
-                            .takeIf { it.isNotBlank() && EInkImageOptimizer.isSafeHttpsExternalUrl(it) }
-                        publishedDate = json.optString("publishedDate")
-                            .takeIf { it.isNotBlank() }
-                            ?.let { DateUtils.parseDate(it) }
-                        measuredCssH = json.optInt("pageCssH", cssH).coerceAtLeast(100)
-                        actualCssW = json.optInt("pageCssW", cssW).coerceAtLeast(100)
-                        measuredDpr = json.optDouble("dpr", 0.0).toFloat()
-                        measuredVvScale = json.optDouble("vvScale", 1.0).toFloat().let { if (it in 0.25f..4f) it else 1f }
-                        measuredViewportCssW = json.optDouble("viewportCssW", 0.0).toFloat()
-                        val totalCssH = json.optInt("totalHeight", measuredCssH).coerceAtLeast(measuredCssH)
-                        val firstContentTop = json.optInt("firstContentTop", 0).coerceAtLeast(0)
+                    withContext(Dispatchers.Default) {
+                        try {
+                            val json = JSONObject(layoutJsonStr)
+                            pageTitle = json.optString("title").takeIf { it.isNotBlank() }
+                            excerpt = json.optString("excerpt").takeIf { it.isNotBlank() }
+                            leadImageUrl = json.optString("leadImage")
+                                .takeIf { it.isNotBlank() && EInkImageOptimizer.isSafeHttpsExternalUrl(it) }
+                            leadImageDataUrl = json.optString("leadImageDataUrl")
+                                .takeIf { it.startsWith("data:image/", ignoreCase = true) && it.length <= 400_000 }
+                            publishedDate = json.optString("publishedDate")
+                                .takeIf { it.isNotBlank() }
+                                ?.let { DateUtils.parseDate(it) }
+                            extractedAuthor = json.optString("author").takeIf { it.isNotBlank() }
+                            measuredCssH = json.optInt("pageCssH", cssH).coerceAtLeast(100)
+                            actualCssW = json.optInt("pageCssW", cssW).coerceAtLeast(100)
+                            measuredDpr = json.optDouble("dpr", 0.0).toFloat()
+                            measuredVvScale = json.optDouble("vvScale", 1.0).toFloat().let { if (it in 0.25f..4f) it else 1f }
+                            measuredViewportCssW = json.optDouble("viewportCssW", 0.0).toFloat()
+                            val totalCssH = json.optInt("totalHeight", measuredCssH).coerceAtLeast(measuredCssH)
+                            val firstContentTop = json.optInt("firstContentTop", 0).coerceAtLeast(0)
 
-                        val rawBoxes = json.optJSONArray("boxes") ?: JSONArray()
-                        for (i in 0 until rawBoxes.length()) {
-                            val b = rawBoxes.optJSONArray(i) ?: continue
-                            val t = b.optInt(0, 0)
-                            val bot = b.optInt(1, 0)
-                            val kind = b.optInt(2, 0)
-                            if (bot > t) {
-                                parsedBoxes.add(LayoutBox(top = t, bottom = bot, isKeepBlock = (kind == 1)))
-                            }
-                        }
-
-                        val rawBgLayers = json.optJSONArray("bgLayers") ?: JSONArray()
-                        for (i in 0 until rawBgLayers.length()) {
-                            val bl = rawBgLayers.optJSONArray(i) ?: continue
-                            val t = bl.optInt(0, 0)
-                            val bot = bl.optInt(1, 0)
-                            val l = bl.optInt(2, 0)
-                            val r = bl.optInt(3, 0)
-                            val root = bl.optInt(4, 0) == 1
-                            if (bot > t && r > l) {
-                                parsedBgLayers.add(BgLayer(top = t, bottom = bot, left = l, right = r, isRoot = root))
-                            }
-                        }
-
-                        val rawMediaRects = json.optJSONArray("mediaRects") ?: JSONArray()
-                        for (i in 0 until rawMediaRects.length()) {
-                            val mr = rawMediaRects.optJSONArray(i) ?: continue
-                            val t = mr.optInt(0, 0)
-                            val bot = mr.optInt(1, 0)
-                            val l = mr.optInt(2, 0)
-                            val r = mr.optInt(3, 0)
-                            if (bot > t && r > l) {
-                                parsedMediaRects.add(MediaRect(top = t, bottom = bot, left = l, right = r))
-                            }
-                        }
-
-                        if (parsedBoxes.isNotEmpty()) {
-                            layoutPlan = preparePageLayoutPlan(
-                                totalHeight = totalCssH,
-                                pageHeight = measuredCssH,
-                                firstContentTop = firstContentTop,
-                                rawBoxes = parsedBoxes
-                            )
-                        } else {
-                            val ranges = json.optJSONArray("pages") ?: JSONArray()
-                            for (i in 0 until minOf(ranges.length(), MAX_PAGES)) {
-                                val pair = ranges.optJSONArray(i) ?: continue
-                                val startCssY = pair.optInt(0, 0)
-                                val endCssY = pair.optInt(1, startCssY + measuredCssH)
-                                if (endCssY > startCssY) {
-                                    staticCuts.add(startCssY to endCssY)
+                            val rawBoxes = json.optJSONArray("boxes") ?: JSONArray()
+                            for (i in 0 until rawBoxes.length()) {
+                                val b = rawBoxes.optJSONArray(i) ?: continue
+                                val t = b.optInt(0, 0)
+                                val bot = b.optInt(1, 0)
+                                val rawKind = b.optInt(2, 0)
+                                if (bot > t) {
+                                    val boxKind = when (rawKind) {
+                                        1 -> BoxKind.HARD_MEDIA
+                                        2 -> BoxKind.SOFT_CONTAINER
+                                        3 -> BoxKind.HEADING_KEEP
+                                        4 -> BoxKind.WIDOW_ORPHAN
+                                        else -> BoxKind.TEXT_LINE
+                                    }
+                                    parsedBoxes.add(
+                                        LayoutBox(
+                                            top = t,
+                                            bottom = bot,
+                                            isKeepBlock = (boxKind != BoxKind.TEXT_LINE),
+                                            isSoftKeepBlock = (boxKind == BoxKind.SOFT_CONTAINER),
+                                            kind = boxKind
+                                        )
+                                    )
                                 }
                             }
+
+                            val rawBgLayers = json.optJSONArray("bgLayers") ?: JSONArray()
+                            for (i in 0 until rawBgLayers.length()) {
+                                val bl = rawBgLayers.optJSONArray(i) ?: continue
+                                val t = bl.optInt(0, 0)
+                                val bot = bl.optInt(1, 0)
+                                val l = bl.optInt(2, 0)
+                                val r = bl.optInt(3, 0)
+                                val root = bl.optInt(4, 0) == 1
+                                if (bot > t && r > l) {
+                                    parsedBgLayers.add(BgLayer(top = t, bottom = bot, left = l, right = r, isRoot = root))
+                                }
+                            }
+
+                            val rawMediaRects = json.optJSONArray("mediaRects") ?: JSONArray()
+                            for (i in 0 until rawMediaRects.length()) {
+                                val mr = rawMediaRects.optJSONArray(i) ?: continue
+                                val t = mr.optInt(0, 0)
+                                val bot = mr.optInt(1, 0)
+                                val l = mr.optInt(2, 0)
+                                val r = mr.optInt(3, 0)
+                                if (bot > t && r > l) {
+                                    parsedMediaRects.add(MediaRect(top = t, bottom = bot, left = l, right = r))
+                                }
+                            }
+
+                            if (parsedBoxes.isNotEmpty()) {
+                                layoutPlan = preparePageLayoutPlan(
+                                    totalHeight = totalCssH,
+                                    pageHeight = measuredCssH,
+                                    firstContentTop = firstContentTop,
+                                    rawBoxes = parsedBoxes
+                                )
+                            } else {
+                                val ranges = json.optJSONArray("pages") ?: JSONArray()
+                                for (i in 0 until minOf(ranges.length(), MAX_PAGES)) {
+                                    val pair = ranges.optJSONArray(i) ?: continue
+                                    val startCssY = pair.optInt(0, 0)
+                                    val endCssY = pair.optInt(1, startCssY + measuredCssH)
+                                    if (endCssY > startCssY) {
+                                        staticCuts.add(startCssY to endCssY)
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            SafeLogger.w(TAG, "Failed to parse layout cuts JSON", e)
                         }
-                    } catch (e: Exception) {
-                        SafeLogger.w(TAG, "Failed to parse layout cuts JSON", e)
                     }
                 }
 
@@ -633,45 +858,83 @@ object WebPageXtchRenderer {
                 } else {
                     viewW.toFloat() / actualCssW.toFloat()
                 }
-                val effectiveViewportCssW = measuredViewportCssW.takeIf { it >= 100f } ?: actualCssW.toFloat()
+                val cropSrcW = computeContentCropWidth(
+                    viewW = viewW,
+                    actualCssW = actualCssW,
+                    cssW = cssW,
+                    cssToViewScale = cssToViewScale,
+                    measuredDpr = measuredDpr
+                )
+                val effectiveViewportCssW = if (cropSrcW < viewW) {
+                    actualCssW.toFloat()
+                } else {
+                    measuredViewportCssW.takeIf { it >= 100f } ?: actualCssW.toFloat()
+                }
+                SafeLogger.d(
+                    TAG,
+                    "Layout metrics: view=${viewW}x$viewH, css=${actualCssW}x$measuredCssH, vpW=$measuredViewportCssW, dpr=$measuredDpr, vvScale=$measuredVvScale, cropSrcW=$cropSrcW"
+                )
                 val viewBitmap = createBitmap(viewW, viewH)
                 val viewCanvas = Canvas(viewBitmap)
                 val pageBitmap = createBitmap(targetW, targetH)
                 val pageCanvas = Canvas(pageBitmap)
                 val downsamplePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                val xthScratch = XtcBuilder.XthScratchBuffers(targetW * targetH)
+                val xthScratch = withContext(Dispatchers.Default) {
+                    XtcBuilder.XthScratchBuffers(targetW * targetH, targetW)
+                }
                 var areaSrcBuf: IntArray? = null
                 var areaHorizBuf: IntArray? = null
                 var areaDstBuf: IntArray? = null
+                val paddedBitmapScratch = arrayOfNulls<Bitmap>(1)
+                var hasNonBlankPage = false
+                var scrollOverlaysHiddenOnce = false
 
+                val pageStreamOut = withContext(Dispatchers.IO) {
+                    BufferedOutputStream(FileOutputStream(pageStreamFile))
+                }
                 try {
                     var currentCssY = layoutPlan?.initialStartY?.toFloat() ?: 0f
+                    var plannedCuts = if (layoutPlan != null) {
+                        withContext(Dispatchers.Default) {
+                            computeOptimalPageCuts(layoutPlan, measuredCssH, layoutPlan.initialStartY, MAX_PAGES)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    var plannedIdx = 0
                     var pageIndex = 0
                     while (pageIndex < MAX_PAGES) {
+                        if (renderProcessGone.get()) break
                         val plannedEndCssY: Float
                         val isLastPage: Boolean
                         if (layoutPlan != null) {
                             val yInt = kotlin.math.floor(currentCssY).toInt().coerceAtLeast(0)
                             if (yInt >= layoutPlan.effectiveTotalH) break
-                            val remaining = layoutPlan.effectiveTotalH - yInt
-                            if (remaining <= measuredCssH) {
-                                val hasVisibleTail = layoutPlan.validBoxes.any { it.bottom > yInt + 2 && it.top < layoutPlan.effectiveTotalH }
-                                if (pageIndex > 0 && remaining < 24 && !(hasVisibleTail && remaining >= 6)) {
-                                    break
-                                }
-                                plannedEndCssY = minOf(layoutPlan.effectiveTotalH, yInt + measuredCssH).toFloat()
-                                isLastPage = true
-                            } else {
-                                val nextY = computeNextPageCut(
-                                    y = yInt,
-                                    pageHeight = measuredCssH,
-                                    atomicKeepBlocks = layoutPlan.atomicKeepBlocks,
-                                    mergedTextBoxes = layoutPlan.mergedTextBoxes,
-                                    atomicBoxes = layoutPlan.atomicBoxes
-                                )
-                                plannedEndCssY = nextY.toFloat().coerceAtLeast(currentCssY + 16f)
-                                isLastPage = false
+                            if (pageIndex > 0 && layoutPlan.contentBottom > 0 && yInt >= layoutPlan.contentBottom &&
+                                !layoutPlan.validBoxes.any { it.bottom > yInt + 2 && it.top < layoutPlan.effectiveTotalH }
+                            ) {
+                                break
                             }
+                            if (plannedIdx >= plannedCuts.size ||
+                                kotlin.math.abs(yInt - plannedCuts[plannedIdx].first) > 10 ||
+                                (plannedCuts[plannedIdx].second - yInt) > measuredCssH
+                            ) {
+                                plannedCuts = withContext(Dispatchers.Default) {
+                                    computeOptimalPageCuts(
+                                        plan = layoutPlan,
+                                        pageHeight = measuredCssH,
+                                        startY = yInt,
+                                        maxPages = (MAX_PAGES - pageIndex).coerceAtLeast(1)
+                                    )
+                                }
+                                plannedIdx = 0
+                            }
+                            if (plannedIdx >= plannedCuts.size) break
+                            val planned = plannedCuts[plannedIdx++]
+                            plannedEndCssY = planned.second.toFloat().coerceAtLeast(currentCssY + 16f)
+                            isLastPage = plannedIdx >= plannedCuts.size &&
+                                (planned.second >= layoutPlan.effectiveTotalH ||
+                                    (layoutPlan.contentBottom > 0 && planned.second >= layoutPlan.contentBottom))
                         } else {
                             if (pageIndex >= staticCuts.size) break
                             val range = staticCuts[pageIndex]
@@ -681,7 +944,9 @@ object WebPageXtchRenderer {
                         }
 
                         val scrollYPx = kotlin.math.floor(currentCssY * cssToViewScale).toInt().coerceAtLeast(0)
-                        val sliceExpectsContent = parsedBoxes.any { it.bottom > currentCssY + 4f && it.top < plannedEndCssY - 4f }
+                        val sliceExpectsContent = withContext(Dispatchers.Default) {
+                            parsedBoxes.any { it.bottom > currentCssY + 4f && it.top < plannedEndCssY - 4f }
+                        }
 
                         val reader = imageReader
                         var frameSignalForPage: CompletableDeferred<Unit>? = null
@@ -694,10 +959,11 @@ object WebPageXtchRenderer {
                         activeWebView.scrollTo(0, scrollYPx)
                         activeWebView.invalidate()
                         presentation?.window?.decorView?.postInvalidate()
-                        awaitAnimationFrames(activeWebView)
-                        awaitVisualState(activeWebView)
+                        awaitAnimationFrames(activeWebView, isDetachedMode)
+                        awaitVisualState(activeWebView, isDetachedMode)
 
-                        if (scrollYPx > 0) {
+                        if (scrollYPx > 0 && !scrollOverlaysHiddenOnce) {
+                            scrollOverlaysHiddenOnce = true
                             val hidOverlays = evaluateJsString(activeWebView, buildHideScrollOverlaysJs()) == "1"
                             if (hidOverlays) {
                                 if (reader != null) {
@@ -707,8 +973,8 @@ object WebPageXtchRenderer {
                                     activeWebView.invalidate()
                                     presentation?.window?.decorView?.postInvalidate()
                                 }
-                                awaitAnimationFrames(activeWebView)
-                                awaitVisualState(activeWebView)
+                                awaitAnimationFrames(activeWebView, isDetachedMode)
+                                awaitVisualState(activeWebView, isDetachedMode)
                             }
                         }
 
@@ -717,7 +983,8 @@ object WebPageXtchRenderer {
                             ?: (activeWebView.scrollY.toFloat() / cssToViewScale)
 
                         val needsCorrectiveScroll = actualScrollCssY > currentCssY + 0.75f ||
-                            (actualScrollCssY < currentCssY - 1.5f && activeWebView.scrollY == scrollYPx)
+                            (actualScrollCssY < currentCssY - 1.5f && activeWebView.scrollY == scrollYPx) ||
+                            actualScrollCssY < currentCssY - 4f
                         if (needsCorrectiveScroll) {
                             val correctedScrollYPx = (scrollYPx + ((currentCssY - actualScrollCssY) * cssToViewScale).roundToInt())
                                 .coerceAtLeast(0)
@@ -727,13 +994,22 @@ object WebPageXtchRenderer {
                                 frameSignal.set(frameSignalForPage)
                             }
                             activeWebView.scrollTo(0, correctedScrollYPx)
+                            val targetCssInt = currentCssY.roundToInt().coerceAtLeast(0)
+                            evaluateJsString(
+                                activeWebView,
+                                "(function(){ try { window.scrollTo({ top: $targetCssInt, left: 0, behavior: 'instant' }); } catch(e) { window.scrollTo(0, $targetCssInt); } if (document.documentElement) document.documentElement.scrollTop = $targetCssInt; if (document.body) document.body.scrollTop = $targetCssInt; })();"
+                            )
                             activeWebView.invalidate()
                             presentation?.window?.decorView?.postInvalidate()
-                            awaitAnimationFrames(activeWebView)
-                            awaitVisualState(activeWebView)
+                            awaitAnimationFrames(activeWebView, isDetachedMode)
+                            awaitVisualState(activeWebView, isDetachedMode)
                             actualScrollCssY = evaluateJsString(activeWebView, "String(window.scrollY || window.pageYOffset || 0)")
                                 ?.toFloatOrNull()
                                 ?: (activeWebView.scrollY.toFloat() / cssToViewScale)
+                        }
+                        if (pageIndex > 0 && (currentCssY - actualScrollCssY) >= (measuredCssH - 8f)) {
+                            SafeLogger.w(TAG, "Stopping pagination at page ${pageIndex + 1}: viewport stuck at y=$actualScrollCssY (target=$currentCssY)")
+                            break
                         }
 
                         var capturedFromSurface = false
@@ -749,7 +1025,7 @@ object WebPageXtchRenderer {
                             if (image != null) {
                                 try {
                                     capturedFromSurface = withContext(Dispatchers.Default) {
-                                        copyImageToBitmap(image, viewBitmap, viewW, viewH)
+                                        copyImageToBitmap(image, viewBitmap, viewW, viewH, paddedBitmapScratch)
                                     }
                                 } finally {
                                     image.close()
@@ -772,7 +1048,7 @@ object WebPageXtchRenderer {
                                 if (retryImage != null) {
                                     try {
                                         withContext(Dispatchers.Default) {
-                                            copyImageToBitmap(retryImage, viewBitmap, viewW, viewH)
+                                            copyImageToBitmap(retryImage, viewBitmap, viewW, viewH, paddedBitmapScratch)
                                         }
                                     } finally {
                                         retryImage.close()
@@ -818,9 +1094,15 @@ object WebPageXtchRenderer {
                         }
 
                         val visibleViewH = (finalBotViewPx - srcTopViewPx).coerceIn(1, viewH - srcTopViewPx)
-                        val visibleTargetH = ((visibleViewH.toFloat() / viewH.toFloat()) * usableTargetH)
-                            .roundToInt()
-                            .coerceIn(1, usableTargetH)
+                        val visibleTargetH = if (cropSrcW < viewW) {
+                            ((visibleViewH.toFloat() / cropSrcW.toFloat()) * targetW.toFloat())
+                                .roundToInt()
+                                .coerceIn(1, usableTargetH)
+                        } else {
+                            ((visibleViewH.toFloat() / viewH.toFloat()) * usableTargetH)
+                                .roundToInt()
+                                .coerceIn(1, usableTargetH)
+                        }
 
                         pageCanvas.drawColor(pageBaseColor)
                         val startCssInt = currentCssY.roundToInt()
@@ -837,71 +1119,137 @@ object WebPageXtchRenderer {
                             pageHeight = measuredCssH,
                             bgLayers = parsedBgLayers
                         )
-                        paintContinuingMarginBackgrounds(
-                            pageCanvas = pageCanvas,
-                            viewBitmap = viewBitmap,
-                            bands = topBands,
-                            srcRowY = (srcTopViewPx + 1).coerceAtMost(finalBotViewPx - 1),
-                            marginTopPx = 0,
-                            marginBottomPx = topMarginTargetPx,
-                            actualCssW = actualCssW,
-                            viewW = viewW,
-                            targetW = targetW
-                        )
-                        paintContinuingMarginBackgrounds(
-                            pageCanvas = pageCanvas,
-                            viewBitmap = viewBitmap,
-                            bands = botBands,
-                            srcRowY = (finalBotViewPx - 2).coerceAtLeast(srcTopViewPx),
-                            marginTopPx = topMarginTargetPx + visibleTargetH,
-                            marginBottomPx = targetH,
-                            actualCssW = actualCssW,
-                            viewW = viewW,
-                            targetW = targetW
-                        )
-                        if (viewW == targetW && visibleViewH == visibleTargetH) {
-                            pageCanvas.drawBitmap(
-                                viewBitmap,
-                                Rect(0, srcTopViewPx, viewW, finalBotViewPx),
-                                Rect(0, topMarginTargetPx, targetW, topMarginTargetPx + visibleTargetH),
-                                null
-                            )
-                        } else if (viewW > targetW || visibleViewH > visibleTargetH) {
-                            val srcNeeded = viewW * visibleViewH
+                        if (cropSrcW == targetW && visibleViewH == visibleTargetH) {
+                            withContext(Dispatchers.Default) {
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = topBands,
+                                    srcRowY = (srcTopViewPx + 1).coerceAtMost(finalBotViewPx - 1),
+                                    marginTopPx = 0,
+                                    marginBottomPx = topMarginTargetPx,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = botBands,
+                                    srcRowY = (finalBotViewPx - 2).coerceAtLeast(srcTopViewPx),
+                                    marginTopPx = topMarginTargetPx + visibleTargetH,
+                                    marginBottomPx = targetH,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                pageCanvas.drawBitmap(
+                                    viewBitmap,
+                                    Rect(0, srcTopViewPx, cropSrcW, finalBotViewPx),
+                                    Rect(0, topMarginTargetPx, targetW, topMarginTargetPx + visibleTargetH),
+                                    null
+                                )
+                            }
+                        } else if (cropSrcW > targetW || visibleViewH > visibleTargetH) {
+                            val srcNeeded = cropSrcW * visibleViewH
                             val srcBuf = areaSrcBuf?.takeIf { it.size >= srcNeeded }
                                 ?: IntArray(srcNeeded).also { areaSrcBuf = it }
-                            viewBitmap.getPixels(srcBuf, 0, viewW, 0, srcTopViewPx, viewW, visibleViewH)
-
                             val horizNeeded = targetW * visibleViewH
                             val horizBuf = areaHorizBuf?.takeIf { it.size >= horizNeeded }
                                 ?: IntArray(horizNeeded).also { areaHorizBuf = it }
-
                             val dstNeeded = targetW * visibleTargetH
                             val dstBuf = areaDstBuf?.takeIf { it.size >= dstNeeded }
                                 ?: IntArray(dstNeeded).also { areaDstBuf = it }
 
                             withContext(Dispatchers.Default) {
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = topBands,
+                                    srcRowY = (srcTopViewPx + 1).coerceAtMost(finalBotViewPx - 1),
+                                    marginTopPx = 0,
+                                    marginBottomPx = topMarginTargetPx,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = botBands,
+                                    srcRowY = (finalBotViewPx - 2).coerceAtLeast(srcTopViewPx),
+                                    marginTopPx = topMarginTargetPx + visibleTargetH,
+                                    marginBottomPx = targetH,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                viewBitmap.getPixels(srcBuf, 0, cropSrcW, 0, srcTopViewPx, cropSrcW, visibleViewH)
                                 downsampleAreaArgb(
                                     srcPixels = srcBuf,
-                                    srcWidth = viewW,
+                                    srcWidth = cropSrcW,
                                     srcHeight = visibleViewH,
                                     dstWidth = targetW,
                                     dstHeight = visibleTargetH,
                                     scratchHoriz = horizBuf,
                                     scratchOut = dstBuf
                                 )
+                                pageBitmap.setPixels(dstBuf, 0, targetW, 0, topMarginTargetPx, targetW, visibleTargetH)
                             }
-                            pageBitmap.setPixels(dstBuf, 0, targetW, 0, topMarginTargetPx, targetW, visibleTargetH)
                         } else {
-                            pageCanvas.drawBitmap(
-                                viewBitmap,
-                                Rect(0, srcTopViewPx, viewW, finalBotViewPx),
-                                Rect(0, topMarginTargetPx, targetW, topMarginTargetPx + visibleTargetH),
-                                downsamplePaint
-                            )
+                            withContext(Dispatchers.Default) {
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = topBands,
+                                    srcRowY = (srcTopViewPx + 1).coerceAtMost(finalBotViewPx - 1),
+                                    marginTopPx = 0,
+                                    marginBottomPx = topMarginTargetPx,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                paintContinuingMarginBackgrounds(
+                                    pageCanvas = pageCanvas,
+                                    viewBitmap = viewBitmap,
+                                    bands = botBands,
+                                    srcRowY = (finalBotViewPx - 2).coerceAtLeast(srcTopViewPx),
+                                    marginTopPx = topMarginTargetPx + visibleTargetH,
+                                    marginBottomPx = targetH,
+                                    actualCssW = actualCssW,
+                                    viewW = cropSrcW,
+                                    targetW = targetW
+                                )
+                                pageCanvas.drawBitmap(
+                                    viewBitmap,
+                                    Rect(0, srcTopViewPx, cropSrcW, finalBotViewPx),
+                                    Rect(0, topMarginTargetPx, targetW, topMarginTargetPx + visibleTargetH),
+                                    downsamplePaint
+                                )
+                            }
                         }
 
-                        if (showPageNumbers) {
+                        val sampledNonWhite = if (isDetachedMode || pageIndex == 0 || isLastPage || pageIndex == MAX_PAGES - 1 ||
+                            (pageSizes.isNotEmpty() && !sliceExpectsContent)
+                        ) {
+                            withContext(Dispatchers.Default) {
+                                countNonWhitePixelsSampled(pageBitmap, useDarkWebMode)
+                            }
+                        } else {
+                            -1
+                        }
+                        if (pageSizes.isNotEmpty() && !sliceExpectsContent && sampledNonWhite == 0) {
+                            SafeLogger.d(TAG, "Skipping blank page ${pageIndex + 1} (no expected content and 0 foreground pixels)")
+                            if (isLastPage) break
+                            currentCssY = maxOf(actualEndCssY, currentCssY + 16f)
+                            pageIndex++
+                            continue
+                        }
+                        if (sampledNonWhite > 0) {
+                            hasNonBlankPage = true
+                        }
+
+                        if (showFooter) {
                             val sampleY = (targetH - bottomMarginTargetPx / 2).coerceIn(0, targetH - 1)
                             val xs = intArrayOf(
                                 (targetW / 4).coerceIn(0, targetW - 1),
@@ -923,26 +1271,47 @@ object WebPageXtchRenderer {
                         }
 
                         if (pageIndex == 0 || isLastPage || pageIndex == MAX_PAGES - 1) {
-                            val nonWhite = withContext(Dispatchers.Default) {
-                                countNonWhitePixelsSampled(pageBitmap, useDarkWebMode)
+                            SafeLogger.d(TAG, "Page ${pageIndex + 1} drawn (surface=$capturedFromSurface, nonWhite=$sampledNonWhite)")
+                        }
+
+                        if (pageIndex == 0 && existingCoverFile == null && heroFallbackCoverFile == null && parsedMediaRects.isNotEmpty() && effectiveViewportCssW > 0f && viewH > 0) {
+                            val bestHero = parsedMediaRects
+                                .filter { it.top < actualEndCssY && it.bottom > currentCssY }
+                                .mapNotNull { mr ->
+                                    val lPx = ((mr.left.toFloat() / effectiveViewportCssW) * cropSrcW).roundToInt().coerceIn(0, cropSrcW)
+                                    val rPx = ((mr.right.toFloat() / effectiveViewportCssW) * cropSrcW).roundToInt().coerceIn(0, cropSrcW)
+                                    val tPx = ((mr.top.toFloat() - actualScrollCssY) * cssToViewScale).roundToInt().coerceIn(srcTopViewPx, finalBotViewPx)
+                                    val bPx = ((mr.bottom.toFloat() - actualScrollCssY) * cssToViewScale).roundToInt().coerceIn(srcTopViewPx, finalBotViewPx)
+                                    val rw = rPx - lPx
+                                    val rh = bPx - tPx
+                                    if (rw >= (cropSrcW * 0.45f).toInt() && rh >= (viewH * 0.14f).toInt()) {
+                                        Rect(lPx, tPx, rPx, bPx)
+                                    } else null
+                                }
+                                .maxByOrNull { it.width() * it.height() }
+                            if (bestHero != null) {
+                                heroFallbackCoverFile = withContext(Dispatchers.IO) {
+                                    saveHeroFallbackCrop(context, viewBitmap, bestHero)
+                                }
                             }
-                            SafeLogger.d(TAG, "Page ${pageIndex + 1} drawn (surface=$capturedFromSurface, nonWhite=$nonWhite)")
                         }
 
                         val pagePhotoRects = if (parsedMediaRects.isNotEmpty() && effectiveViewportCssW > 0f && viewH > 0) {
-                            parsedMediaRects.mapNotNull { mr ->
-                                if (mr.bottom <= currentCssY || mr.top >= actualEndCssY) {
-                                    null
-                                } else {
-                                    val lPx = ((mr.left.toFloat() / effectiveViewportCssW) * targetW).roundToInt().coerceIn(0, targetW)
-                                    val rPx = ((mr.right.toFloat() / effectiveViewportCssW) * targetW).roundToInt().coerceIn(0, targetW)
-                                    val relTopView = ((maxOf(mr.top.toFloat(), currentCssY) - currentCssY) * cssToViewScale)
-                                    val relBotView = ((minOf(mr.bottom.toFloat(), actualEndCssY) - currentCssY) * cssToViewScale)
-                                    val tPx = (topMarginTargetPx + (relTopView / viewH.toFloat()) * usableTargetH)
-                                        .roundToInt().coerceIn(topMarginTargetPx, topMarginTargetPx + visibleTargetH)
-                                    val bPx = (topMarginTargetPx + (relBotView / viewH.toFloat()) * usableTargetH)
-                                        .roundToInt().coerceIn(topMarginTargetPx, topMarginTargetPx + visibleTargetH)
-                                    if (rPx > lPx && bPx > tPx) Rect(lPx, tPx, rPx, bPx) else null
+                            withContext(Dispatchers.Default) {
+                                parsedMediaRects.mapNotNull { mr ->
+                                    if (mr.bottom <= currentCssY || mr.top >= actualEndCssY) {
+                                        null
+                                    } else {
+                                        val lPx = ((mr.left.toFloat() / effectiveViewportCssW) * targetW).roundToInt().coerceIn(0, targetW)
+                                        val rPx = ((mr.right.toFloat() / effectiveViewportCssW) * targetW).roundToInt().coerceIn(0, targetW)
+                                        val relTopView = ((maxOf(mr.top.toFloat(), currentCssY) - currentCssY) * cssToViewScale)
+                                        val relBotView = ((minOf(mr.bottom.toFloat(), actualEndCssY) - currentCssY) * cssToViewScale)
+                                        val tPx = (topMarginTargetPx + (relTopView / viewH.toFloat()) * usableTargetH)
+                                            .roundToInt().coerceIn(topMarginTargetPx, topMarginTargetPx + visibleTargetH)
+                                        val bPx = (topMarginTargetPx + (relBotView / viewH.toFloat()) * usableTargetH)
+                                            .roundToInt().coerceIn(topMarginTargetPx, topMarginTargetPx + visibleTargetH)
+                                        if (rPx > lPx && bPx > tPx) Rect(lPx, tPx, rPx, bPx) else null
+                                    }
                                 }
                             }
                         } else emptyList()
@@ -950,7 +1319,7 @@ object WebPageXtchRenderer {
                         val pageSize = withContext(Dispatchers.Default) {
                             val xthBlob = XtcBuilder.bitmapToXthPage(pageBitmap, pagePhotoRects, xthScratch)
                             withContext(Dispatchers.IO) {
-                                FileOutputStream(pageStreamFile, true).use { it.write(xthBlob) }
+                                pageStreamOut.write(xthBlob)
                             }
                             xthBlob.size
                         }
@@ -963,76 +1332,282 @@ object WebPageXtchRenderer {
                         pageIndex++
                     }
                 } finally {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        try {
+                            pageStreamOut.flush()
+                        } catch (_: Exception) {}
+                        try {
+                            pageStreamOut.close()
+                        } catch (_: Exception) {}
+                    }
                     frameSignal.set(null)
+                    paddedBitmapScratch[0]?.let { if (!it.isRecycled) it.recycle() }
+                    paddedBitmapScratch[0] = null
                     viewBitmap.recycle()
                     pageBitmap.recycle()
                 }
+                if (isDetachedMode && pageSizes.isNotEmpty() && !hasNonBlankPage) {
+                    SafeLogger.e(TAG, "Aborting XTCH render (detached): all ${pageSizes.size} captured page(s) are blank")
+                    return@withContext false
+                }
                 true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val safeHost = url.toUri().host ?: "(unknown)"
+                val safeHost = SafeLogger.redactHost(normalizedUrl.toUri().host)
                 SafeLogger.e(TAG, "WebView XTCH render failed for host=$safeHost", e)
                 false
             } finally {
+                try { webView?.stopLoading() } catch (_: Exception) {}
+                try {
+                    webView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                } catch (_: Exception) {}
                 try { presentation?.dismiss() } catch (_: Exception) {}
-                try { virtualDisplay?.release() } catch (_: Exception) {}
-                try { imageReader?.close() } catch (_: Exception) {}
                 try {
                     fallbackContainer?.let { container ->
                         (container.parent as? ViewGroup)?.removeView(container)
                     }
                 } catch (_: Exception) {}
-                try {
-                    webView?.stopLoading()
-                    webView?.destroy()
-                } catch (_: Exception) {}
+                try { webView?.destroy() } catch (_: Exception) {}
+                try { virtualDisplay?.release() } catch (_: Exception) {}
+                try { imageReader?.close() } catch (_: Exception) {}
             }
-        }
+                }
+            } ?: false
 
             if (!rendered || pageSizes.isEmpty()) {
+                try { heroFallbackCoverFile?.delete() } catch (_: Exception) {}
                 return null
             }
 
-            if (showPageNumbers && pageSizes.size > 1) {
+            if (showFooter && pageSizes.size > 1) {
                 withContext(Dispatchers.IO) {
-                    stampPageNumbersOnXthStreamFile(
+                    stampFooterOnXthStreamFile(
                         pageStreamFile = pageStreamFile,
                         pageOffsets = pageOffsets,
                         pageSizes = pageSizes,
                         pageFooterBgColors = pageFooterBgColors,
                         targetW = targetW,
                         targetH = targetH,
-                        bottomMarginTargetPx = bottomMarginTargetPx
+                        bottomMarginTargetPx = bottomMarginTargetPx,
+                        footerStyle = footerStyle
                     )
                 }
             }
 
-            val effectiveTitle = title.ifBlank { pageTitle ?: "Article" }
-            val built = withContext(Dispatchers.IO) {
-                XtcBuilder.buildXtchFromPageFile(
-                    outputFile = outputFile,
-                    title = effectiveTitle,
-                    author = author,
-                    pageBlobFile = pageStreamFile,
-                    pageSizes = pageSizes,
-                    width = targetW,
-                    height = targetH
-                )
-            }
-            if (!built) {
-                return null
-            }
+            var downloadedOptCover: OptimizedImage? = null
+            var resultColorCoverFile: File? = null
+            var buildSucceeded = false
+            val resolvedLeadUrl = leadImageUrl
+            val resolvedLeadDataUrl = leadImageDataUrl
+            val resolvedHeroFallback = heroFallbackCoverFile
+            try {
+                var coverBlob: ByteArray? = null
+                val coverSourceFile: File? = when {
+                    existingCoverFile != null && existingCoverFile.exists() && existingCoverFile.canRead() -> existingCoverFile
+                    !resolvedLeadUrl.isNullOrBlank() -> {
+                        downloadedOptCover = try {
+                            ((context.applicationContext as? CrossSendApp)?.imageOptimizer ?: EInkImageOptimizer(context)).optimizeImage(
+                                imageUrl = resolvedLeadUrl,
+                                index = 0,
+                                isCover = true,
+                                maxDimOverride = maxOf(targetW, targetH),
+                                jpegQualityOverride = 82
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        resultColorCoverFile = downloadedOptCover?.colorCoverFile?.takeIf { it.exists() }
+                        downloadedOptCover?.localFile?.takeIf { it.exists() }?.let { local ->
+                            if (resultColorCoverFile == null) local else resultColorCoverFile
+                        } ?: decodeDataUrlCoverToTempFile(context, resolvedLeadDataUrl)?.also {
+                            resultColorCoverFile = it
+                        } ?: resolvedHeroFallback?.takeIf { it.exists() }?.also {
+                            resultColorCoverFile = it
+                        }
+                    }
+                    !resolvedLeadDataUrl.isNullOrBlank() -> {
+                        decodeDataUrlCoverToTempFile(context, resolvedLeadDataUrl)?.also {
+                            resultColorCoverFile = it
+                        } ?: resolvedHeroFallback?.takeIf { it.exists() }?.also {
+                            resultColorCoverFile = it
+                        }
+                    }
+                    resolvedHeroFallback != null && resolvedHeroFallback.exists() -> {
+                        resultColorCoverFile = resolvedHeroFallback
+                        resolvedHeroFallback
+                    }
+                    else -> null
+                }
+                if (coverSourceFile != null && coverSourceFile.exists()) {
+                    coverBlob = withContext(Dispatchers.Default) {
+                        buildEInkCoverXthPage(coverSourceFile, targetW, targetH)
+                    }
+                }
+                downloadedOptCover?.localFile?.let { local ->
+                    if (local != resultColorCoverFile) {
+                        try { local.delete() } catch (_: Exception) {}
+                    }
+                }
 
-            SafeLogger.d(TAG, "Successfully built XTCH (${outputFile.length()} bytes, ${pageSizes.size} pages)")
-            return XtchRenderResult(
-                pageCount = pageSizes.size,
-                title = effectiveTitle,
-                excerpt = excerpt,
-                colorCoverFile = null,
-                leadImageUrl = leadImageUrl,
-                publishedDate = publishedDate
-            )
+                val leadingCover = coverBlob?.takeIf { it.isNotEmpty() }
+                val totalPageCount = pageSizes.size + if (leadingCover != null) 1 else 0
+
+                val effectiveTitle = title.ifBlank { pageTitle ?: "Article" }
+                val effectiveAuthor = author?.takeIf { it.isNotBlank() } ?: extractedAuthor
+                val built = withContext(Dispatchers.IO) {
+                    XtcBuilder.buildXtchFromPageFile(
+                        outputFile = outputFile,
+                        title = effectiveTitle,
+                        author = effectiveAuthor,
+                        pageBlobFile = pageStreamFile,
+                        pageSizes = pageSizes,
+                        width = targetW,
+                        height = targetH,
+                        leadingPageBlob = leadingCover
+                    )
+                }
+                if (!built) {
+                    return null
+                }
+
+                buildSucceeded = true
+                SafeLogger.d(TAG, "Successfully built XTCH (${outputFile.length()} bytes, $totalPageCount pages)")
+                return XtchRenderResult(
+                    pageCount = totalPageCount,
+                    title = effectiveTitle,
+                    excerpt = excerpt,
+                    colorCoverFile = resultColorCoverFile,
+                    leadImageUrl = resolvedLeadUrl,
+                    publishedDate = publishedDate,
+                    author = effectiveAuthor
+                )
+            } finally {
+                if (!buildSucceeded) {
+                    try { resultColorCoverFile?.delete() } catch (_: Exception) {}
+                }
+                if (resolvedHeroFallback != null && resolvedHeroFallback !== resultColorCoverFile) {
+                    try { resolvedHeroFallback.delete() } catch (_: Exception) {}
+                }
+                downloadedOptCover?.localFile?.let { local ->
+                    if (local != resultColorCoverFile) {
+                        try { local.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
         } finally {
             try { pageStreamFile.delete() } catch (_: Exception) {}
+        }
+        }
+    }
+
+    private fun saveHeroFallbackCrop(context: Context, viewBitmap: Bitmap, rect: Rect): File? {
+        return try {
+            val left = rect.left.coerceIn(0, viewBitmap.width - 1)
+            val top = rect.top.coerceIn(0, viewBitmap.height - 1)
+            val right = rect.right.coerceIn(left + 1, viewBitmap.width)
+            val bottom = rect.bottom.coerceIn(top + 1, viewBitmap.height)
+            val w = right - left
+            val h = bottom - top
+            if (w < 40 || h < 40) return null
+            val cropped = Bitmap.createBitmap(viewBitmap, left, top, w, h)
+            try {
+                val outFile = File.createTempFile("xtch_cover_src_", ".jpg", context.cacheDir)
+                FileOutputStream(outFile).use { out ->
+                    cropped.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                }
+                outFile
+            } finally {
+                if (!cropped.isRecycled) cropped.recycle()
+            }
+        } catch (e: Exception) {
+            SafeLogger.w(TAG, "Failed to save hero fallback crop", e)
+            null
+        }
+    }
+
+    private fun decodeDataUrlCoverToTempFile(context: Context, dataUrl: String?): File? {
+        if (dataUrl.isNullOrBlank() || !dataUrl.startsWith("data:image/", ignoreCase = true)) return null
+        val commaIdx = dataUrl.indexOf(',')
+        if (commaIdx <= 0 || commaIdx >= dataUrl.length - 1) return null
+        return try {
+            val header = dataUrl.substring(0, commaIdx)
+            if (!header.contains(";base64", ignoreCase = true)) return null
+            val rawBytes = android.util.Base64.decode(dataUrl.substring(commaIdx + 1), android.util.Base64.DEFAULT)
+            if (rawBytes.isEmpty()) return null
+            val boundsOpts = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            val srcW = boundsOpts.outWidth
+            val srcH = boundsOpts.outHeight
+            if (!EInkImageOptimizer.isAllowedImageDimensions(srcW, srcH)) {
+                return null
+            }
+            val (targetW, targetH) = EInkImageOptimizer.getTargetScreenDimensions(context)
+            val sampleSize = EInkImageOptimizer.computeBoundedSampleSize(srcW, srcH, targetW, targetH)
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+            try {
+                val outFile = File.createTempFile("xtch_cover_src_", ".jpg", context.cacheDir)
+                FileOutputStream(outFile).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                }
+                outFile
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        } catch (e: Exception) {
+            SafeLogger.w(TAG, "Failed to decode data URL cover", e)
+            null
+        }
+    }
+
+    internal fun createEInkCoverBitmap(source: Bitmap, targetW: Int, targetH: Int): Bitmap {
+        val result = createBitmap(targetW, targetH)
+        val canvas = Canvas(result)
+        canvas.drawColor(Color.WHITE)
+        val scale = maxOf(
+            targetW.toFloat() / source.width.coerceAtLeast(1),
+            targetH.toFloat() / source.height.coerceAtLeast(1)
+        )
+        val drawnW = source.width * scale
+        val drawnH = source.height * scale
+        val left = (targetW - drawnW) / 2f
+        val top = (targetH - drawnH) / 2f
+        val destRect = android.graphics.RectF(left, top, left + drawnW, top + drawnH)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(source, null, destRect, paint)
+        return result
+    }
+
+    private fun buildEInkCoverXthPage(coverFile: File, targetW: Int, targetH: Int): ByteArray? {
+        var decoded: Bitmap? = null
+        var coverBmp: Bitmap? = null
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(coverFile.absolutePath, bounds)
+            if (!EInkImageOptimizer.isAllowedImageDimensions(bounds.outWidth, bounds.outHeight)) return null
+            val maxTarget = maxOf(targetW, targetH)
+            val inSample = EInkImageOptimizer.computeBoundedSampleSize(bounds.outWidth, bounds.outHeight, maxTarget, maxTarget)
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = inSample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            decoded = android.graphics.BitmapFactory.decodeFile(coverFile.absolutePath, opts) ?: return null
+            coverBmp = createEInkCoverBitmap(decoded, targetW, targetH)
+            XtcBuilder.bitmapToXthPage(coverBmp, listOf(Rect(0, 0, targetW, targetH)))
+        } catch (e: Exception) {
+            SafeLogger.w(TAG, "Failed to encode XTCH cover page", e)
+            null
+        } finally {
+            if (coverBmp != null && !coverBmp.isRecycled) coverBmp.recycle()
+            if (decoded != null && !decoded.isRecycled) decoded.recycle()
         }
     }
 
@@ -1047,7 +1622,13 @@ object WebPageXtchRenderer {
         }
     }
 
-    private fun copyImageToBitmap(image: Image, dest: Bitmap, width: Int, height: Int): Boolean {
+    private fun copyImageToBitmap(
+        image: Image,
+        dest: Bitmap,
+        width: Int,
+        height: Int,
+        paddedScratch: Array<Bitmap?>? = null
+    ): Boolean {
         return try {
             val plane = image.planes[0]
             val buffer = plane.buffer
@@ -1059,13 +1640,24 @@ object WebPageXtchRenderer {
                 dest.copyPixelsFromBuffer(buffer)
                 return true
             }
-            val paddedBitmap = createBitmap(maxOf(width, rowPixels), height)
+            val paddedWidth = maxOf(width, rowPixels)
+            val reusable = paddedScratch?.get(0)?.takeIf {
+                !it.isRecycled && it.width == paddedWidth && it.height == height
+            }
+            val paddedBitmap = reusable ?: createBitmap(paddedWidth, height).also { created ->
+                if (paddedScratch != null) {
+                    paddedScratch[0]?.let { old -> if (!old.isRecycled) old.recycle() }
+                    paddedScratch[0] = created
+                }
+            }
             try {
                 paddedBitmap.copyPixelsFromBuffer(buffer)
                 val c = Canvas(dest)
                 c.drawBitmap(paddedBitmap, Rect(0, 0, width, height), Rect(0, 0, width, height), null)
             } finally {
-                paddedBitmap.recycle()
+                if (paddedScratch == null) {
+                    paddedBitmap.recycle()
+                }
             }
             true
         } catch (e: Exception) {
@@ -1074,7 +1666,8 @@ object WebPageXtchRenderer {
         }
     }
 
-    private suspend fun awaitAnimationFrames(webView: WebView) {
+    private suspend fun awaitAnimationFrames(webView: WebView, isDetached: Boolean = false) {
+        if (isDetached) return
         withTimeoutOrNull(250L) {
             repeat(2) {
                 kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
@@ -1086,7 +1679,8 @@ object WebPageXtchRenderer {
         }
     }
 
-    private suspend fun awaitVisualState(webView: WebView) {
+    private suspend fun awaitVisualState(webView: WebView, isDetached: Boolean = false) {
+        if (isDetached) return
         withTimeoutOrNull(400L) {
             kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
                 try {
@@ -1102,7 +1696,8 @@ object WebPageXtchRenderer {
         }
     }
 
-    private suspend fun waitForWebAssets(webView: WebView) {
+    private suspend fun waitForWebAssets(webView: WebView, isAborted: () -> Boolean = { false }) {
+        if (isAborted()) return
         // Trigger lazy-loaded images and web fonts so they receive real dimensions before pagination measurement
         val activateLazyJs = """
             (function() {
@@ -1135,6 +1730,27 @@ object WebPageXtchRenderer {
                             sources[s].setAttribute('srcset', sources[s].getAttribute('data-srcset'));
                         }
                     }
+                    var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                    for (var vi = 0; vi < vids.length; vi++) {
+                        var v = vids[vi];
+                        var vr = v.getBoundingClientRect();
+                        if (vr.width >= 60 && vr.height >= 40 && !v.getAttribute('poster')) {
+                            if (v.readyState < 2) {
+                                v.muted = true;
+                                v.playsInline = true;
+                                v.preload = 'auto';
+                                try {
+                                    var playRes = v.play();
+                                    if (playRes && playRes.catch) playRes.catch(function(){});
+                                } catch (ePlay) {}
+                            }
+                            if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 0.6 && v.currentTime < 0.25) {
+                                try {
+                                    v.currentTime = Math.min(v.duration * 0.35, 1.5);
+                                } catch (eSeek) {}
+                            }
+                        }
+                    }
                 } catch (e) {}
             })();
         """.trimIndent()
@@ -1142,12 +1758,14 @@ object WebPageXtchRenderer {
 
         // Warmup scroll sweep so IntersectionObserver lazy sections and deferred images hydrate before layout measurement
         for (frac in floatArrayOf(0.25f, 0.55f, 0.85f, 0f)) {
+            if (isAborted()) return
             evaluateJsString(
                 webView,
                 "(function(){ var h = Math.max(document.documentElement.scrollHeight||0, document.body?document.body.scrollHeight:0); var y = Math.floor(h * $frac); try { window.scrollTo({ top: y, left: 0, behavior: 'instant' }); } catch (e) { window.scrollTo(0, y); } })();"
             )
             delay(140L)
         }
+        if (isAborted()) return
         evaluateJsString(webView, activateLazyJs)
 
         val js = """
@@ -1157,30 +1775,76 @@ object WebPageXtchRenderer {
                     var imgs = Array.prototype.slice.call(document.images || []);
                     var pending = imgs.filter(function(i) {
                         var hasSrc = !!(i.currentSrc || i.getAttribute('src'));
-                        return hasSrc && i.complete === false;
+                        if (!hasSrc || i.complete !== false) return false;
+                        if (i.closest && i.closest('[hidden], [aria-hidden="true"]')) return false;
+                        var cs = window.getComputedStyle(i);
+                        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                        var r = i.getBoundingClientRect();
+                        if ((r.width > 0 && r.width <= 3) || (r.height > 0 && r.height <= 3)) return false;
+                        return true;
                     }).length;
                     var fontsOk = (window.__xtchFontsReady === true) || !document.fonts || document.fonts.status === 'loaded';
                     return (bodyLen > 40 && pending === 0 && fontsOk) ? "1" : "0";
                 } catch (e) { return "1"; }
             })();
         """.trimIndent()
-        for (attempt in 0 until 16) {
+        for (attempt in 0 until 12) {
+            if (isAborted()) return
             val res = evaluateJsString(webView, js)
             if (res == "1") break
             delay(250L)
         }
     }
 
+    private suspend fun waitForFrozenVideoImages(webView: WebView, isAborted: () -> Boolean = { false }): Boolean {
+        if (isAborted()) return false
+        val hasStills = evaluateJsString(
+            webView,
+            "(function(){ return document.querySelectorAll('img.__xtch_video_still').length > 0 ? '1' : '0'; })();"
+        ) == "1"
+        if (!hasStills) return false
+        val checkJs = """
+            (function() {
+                try {
+                    var imgs = Array.prototype.slice.call(document.querySelectorAll('img.__xtch_video_still'));
+                    var allDone = true;
+                    for (var i = 0; i < imgs.length; i++) {
+                        var im = imgs[i];
+                        if (!im.complete) {
+                            allDone = false;
+                            continue;
+                        }
+                        if (im.naturalWidth === 0 && im.dataset && im.dataset.xtchFallbackSrc) {
+                            im.src = im.dataset.xtchFallbackSrc;
+                            delete im.dataset.xtchFallbackSrc;
+                            allDone = false;
+                        }
+                    }
+                    return allDone ? "1" : "0";
+                } catch (e) { return "1"; }
+            })();
+        """.trimIndent()
+        for (attempt in 0 until 16) {
+            if (isAborted()) return true
+            val done = evaluateJsString(webView, checkJs)
+            if (done == "1") break
+            delay(150L)
+        }
+        return true
+    }
+
     private suspend fun evaluateJsString(webView: WebView, script: String): String? {
-        return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            webView.evaluateJavascript(script) { raw ->
-                val decoded = try {
-                    if (raw == null || raw == "null") null
-                    else JSONTokener(raw).nextValue()?.toString()
-                } catch (_: Exception) {
-                    raw
+        return withTimeoutOrNull(15_000L) {
+            kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                webView.evaluateJavascript(script) { raw ->
+                    val decoded = try {
+                        if (raw == null || raw == "null") null
+                        else JSONTokener(raw).nextValue()?.toString()
+                    } catch (_: Exception) {
+                        raw
+                    }
+                    if (cont.isActive) cont.resume(decoded)
                 }
-                if (cont.isActive) cont.resume(decoded)
             }
         }
     }
@@ -1315,7 +1979,8 @@ object WebPageXtchRenderer {
         fallbackCssH: Int,
         lightenDark: Boolean,
         fallbackLang: String = "en",
-        darkMode: Boolean = false
+        darkMode: Boolean = false,
+        freezeMedia: Boolean = true
     ): String {
         val safeFallbackLang = fallbackLang.trim()
             .replace('_', '-')
@@ -1338,7 +2003,7 @@ object WebPageXtchRenderer {
                         if (document.head) document.head.appendChild(metaVp);
                     }
                     if (metaVp) {
-                        metaVp.setAttribute('content', 'width=' + pageW + ', initial-scale=1.0, maximum-scale=1.0, user-scalable=no');
+                        metaVp.setAttribute('content', 'width=' + pageW + ', initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no');
                     }
 
                     ${if (!darkMode) """
@@ -1377,12 +2042,12 @@ object WebPageXtchRenderer {
                         style.id = '__xtch_style';
                         style.textContent =
                             '$colorSchemeCssRule' +
-                            'html { width: ' + pageW + 'px !important; max-width: ' + pageW + 'px !important; ' +
+                            'html { position: static !important; width: ' + pageW + 'px !important; max-width: ' + pageW + 'px !important; ' +
                             'height: auto !important; min-height: 0 !important; max-height: none !important; ' +
                             'overflow-x: clip !important; overflow-y: visible !important; overflow-anchor: none !important; ' +
                             'scroll-behavior: auto !important; scroll-snap-type: none !important; ' +
                             'margin: 0 !important; padding: 0 !important; box-sizing: border-box !important; } ' +
-                            'body { width: ' + pageW + 'px !important; max-width: ' + pageW + 'px !important; ' +
+                            'body { position: static !important; width: ' + pageW + 'px !important; max-width: ' + pageW + 'px !important; ' +
                             'height: auto !important; min-height: 0 !important; max-height: none !important; ' +
                             'overflow-x: clip !important; overflow-y: visible !important; overflow-anchor: none !important; ' +
                             'scroll-behavior: auto !important; scroll-snap-type: none !important; ' +
@@ -1396,42 +2061,267 @@ object WebPageXtchRenderer {
                             'p, li, dt, dd, blockquote, figcaption, td, th, h1, h2, h3, h4, h5, h6 { ' +
                             'hyphens: auto !important; -webkit-hyphens: auto !important; hyphenate-limit-chars: 6 3 2; } ' +
                             'code, pre, kbd, samp, var { hyphens: none !important; -webkit-hyphens: none !important; } ' +
-                            'img, svg, video, iframe, table { max-width: 100% !important; height: auto !important; } ' +
+                            'img, svg, video, iframe, table { max-width: 100% !important; } ' +
+                            'img:not([class*="fill"]):not([style*="height: 100%"]):not([style*="height:100%"]), video { height: auto; } ' +
+                            '[data-xtch-annotated-graphic="1"] * { hyphens: none !important; -webkit-hyphens: none !important; } ' +
                             '*::-webkit-scrollbar { display: none !important; }';
                         (document.head || document.documentElement).appendChild(style);
+                    }
+
+                    function isClippedHorizontallyByAncestor(el) {
+                        var cur = el ? el.parentElement : null;
+                        while (cur && cur !== document.body && cur !== document.documentElement) {
+                            var acs = window.getComputedStyle(cur);
+                            var ovX = acs.overflowX || acs.overflow || '';
+                            if (ovX === 'hidden' || ovX === 'clip' || ovX === 'auto' || ovX === 'scroll') {
+                                var ar = cur.getBoundingClientRect();
+                                if (ar.width > 16 && ar.right <= pageW + 2 && ar.left >= -2) {
+                                    return true;
+                                }
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return false;
+                    }
+
+                    var freezeVideosForPrint = function() {
+                        try {
+                            var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                            for (var vi = 0; vi < vids.length; vi++) {
+                                var v = vids[vi];
+                                if (v.dataset && v.dataset.xtchVideoFrozen === '1') continue;
+                                var vcs = window.getComputedStyle(v);
+                                if (vcs.display === 'none' || vcs.visibility === 'hidden') continue;
+                                var vr = v.getBoundingClientRect();
+                                if (vr.width < 24 || vr.height < 24) continue;
+                                try { v.pause(); } catch (eP) {}
+                                v.removeAttribute('controls');
+
+                                var posterAttr = v.getAttribute('poster') || v.getAttribute('data-poster') || '';
+                                var posterUrl = '';
+                                if (posterAttr) {
+                                    try {
+                                        var resolvedPoster = new URL(posterAttr.trim(), window.location.href).href;
+                                        if (resolvedPoster.indexOf('https://') === 0 || resolvedPoster.indexOf('http://') === 0) {
+                                            posterUrl = resolvedPoster;
+                                        }
+                                    } catch (ePos) {}
+                                }
+
+                                var canvasSrc = '';
+                                var nonUniformRatio = 1.0;
+                                if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+                                    try {
+                                        var cw = Math.min(720, Math.max(120, Math.round(v.videoWidth)));
+                                        var ch = Math.max(80, Math.round(cw * (v.videoHeight / Math.max(1, v.videoWidth))));
+                                        var cv = document.createElement('canvas');
+                                        cv.width = cw;
+                                        cv.height = ch;
+                                        var ctx = cv.getContext('2d');
+                                        if (ctx) {
+                                            ctx.drawImage(v, 0, 0, cw, ch);
+                                            canvasSrc = cv.toDataURL('image/jpeg', 0.88);
+                                            try {
+                                                var sampleCv = document.createElement('canvas');
+                                                sampleCv.width = 32;
+                                                sampleCv.height = 32;
+                                                var sCtx = sampleCv.getContext('2d');
+                                                if (sCtx) {
+                                                    sCtx.drawImage(cv, 0, 0, 32, 32);
+                                                    var pxData = sCtx.getImageData(0, 0, 32, 32).data;
+                                                    var r0 = pxData[0], g0 = pxData[1], b0 = pxData[2];
+                                                    var diffCount = 0;
+                                                    var totalSamples = 0;
+                                                    for (var syIdx = 0; syIdx < 32; syIdx += 2) {
+                                                        for (var sxIdx = 0; sxIdx < 32; sxIdx += 2) {
+                                                            var off = (syIdx * 32 + sxIdx) * 4;
+                                                            totalSamples++;
+                                                            if (Math.abs(pxData[off] - r0) > 28 ||
+                                                                Math.abs(pxData[off + 1] - g0) > 28 ||
+                                                                Math.abs(pxData[off + 2] - b0) > 28) {
+                                                                diffCount++;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (totalSamples > 0) {
+                                                        nonUniformRatio = diffCount / totalSamples;
+                                                    }
+                                                }
+                                            } catch (eSample) {}
+                                        }
+                                    } catch (eCanvas) {
+                                        canvasSrc = '';
+                                    }
+                                }
+
+                                var stillSrc = '';
+                                var fallbackSrc = '';
+                                if (posterUrl && (!canvasSrc || (v.currentTime || 0) < 0.4 || nonUniformRatio < 0.18)) {
+                                    stillSrc = posterUrl;
+                                    if (canvasSrc) fallbackSrc = canvasSrc;
+                                } else if (canvasSrc) {
+                                    stillSrc = canvasSrc;
+                                    if (posterUrl) fallbackSrc = posterUrl;
+                                } else if (posterUrl) {
+                                    stillSrc = posterUrl;
+                                }
+
+                                if (stillSrc) {
+                                    v.dataset.xtchVideoFrozen = '1';
+                                    var stillImg = document.createElement('img');
+                                    stillImg.className = '__xtch_video_still';
+                                    stillImg.alt = v.getAttribute('aria-label') || 'Video frame';
+                                    stillImg.loading = 'eager';
+                                    stillImg.decoding = 'sync';
+                                    stillImg.src = stillSrc;
+                                    if (fallbackSrc) {
+                                        stillImg.dataset.xtchFallbackSrc = fallbackSrc;
+                                    }
+                                    if (vcs.position === 'absolute') {
+                                        stillImg.style.setProperty('display', 'block', 'important');
+                                        stillImg.style.setProperty('position', 'absolute', 'important');
+                                        stillImg.style.setProperty('top', vcs.top, 'important');
+                                        stillImg.style.setProperty('left', vcs.left, 'important');
+                                        stillImg.style.setProperty('width', Math.round(vr.width) + 'px', 'important');
+                                        stillImg.style.setProperty('height', Math.round(vr.height) + 'px', 'important');
+                                        stillImg.style.setProperty('max-width', '100%', 'important');
+                                        stillImg.style.setProperty('object-fit', (vcs.objectFit && vcs.objectFit !== 'fill') ? vcs.objectFit : 'cover', 'important');
+                                    } else {
+                                        stillImg.style.setProperty('display', 'block', 'important');
+                                        stillImg.style.setProperty('width', '100%', 'important');
+                                        stillImg.style.setProperty('max-width', '100%', 'important');
+                                        stillImg.style.setProperty('height', 'auto', 'important');
+                                        stillImg.style.setProperty('object-fit', 'contain', 'important');
+                                        stillImg.style.setProperty('margin-left', 'auto', 'important');
+                                        stillImg.style.setProperty('margin-right', 'auto', 'important');
+                                    }
+                                    if (v.parentElement) {
+                                        v.parentElement.insertBefore(stillImg, v);
+                                        var overlayCtrls = v.parentElement.querySelectorAll('button[aria-label*="play" i], [class*="play-button" i], [class*="vjs-big-play" i], [class*="jw-controls" i], [class*="plyr__controls" i]');
+                                        for (var oci = 0; oci < overlayCtrls.length; oci++) {
+                                            overlayCtrls[oci].style.setProperty('display', 'none', 'important');
+                                        }
+                                    }
+                                    v.style.setProperty('display', 'none', 'important');
+                                    if (vr.width >= pageW * 0.45 && vr.height >= 100) {
+                                        if (stillSrc.indexOf('data:image/') === 0 && !window.__xtchHeroStillDataUrl) {
+                                            window.__xtchHeroStillDataUrl = stillSrc;
+                                        } else if (stillSrc.indexOf('http') === 0 && !window.__xtchHeroStillUrl) {
+                                            window.__xtchHeroStillUrl = stillSrc;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (eVid) {}
+                    };
+                    if (${if (freezeMedia) "true" else "false"}) {
+                        freezeVideosForPrint();
+                    }
+
+                    var annotatedRoots = [];
+                    var relCandidates = document.querySelectorAll('div, section, figure');
+                    for (var ari = 0; ari < relCandidates.length; ari++) {
+                        var arEl = relCandidates[ari];
+                        var arTag = (arEl.tagName || '').toLowerCase();
+                        if (arTag === 'body' || arTag === 'html' || arTag === 'main' || arTag === 'article') continue;
+                        var arCs = window.getComputedStyle(arEl);
+                        if (arCs.position !== 'relative' || arCs.display === 'none' || arCs.visibility === 'hidden') continue;
+                        var arRect = arEl.getBoundingClientRect();
+                        if (arRect.width < 120 || arRect.height < 80) continue;
+                        var bgMedia = arEl.querySelector('img, svg');
+                        if (!bgMedia) continue;
+                        var bgRect = bgMedia.getBoundingClientRect();
+                        if (bgRect.width < 100 || bgRect.height < 80) continue;
+                        var hasAbsHeading = false;
+                        var absTextCount = 0;
+                        var absChildren = arEl.querySelectorAll('div, span, p');
+                        for (var aci = 0; aci < absChildren.length; aci++) {
+                            var abEl = absChildren[aci];
+                            var abCs = window.getComputedStyle(abEl);
+                            if (abCs.position === 'absolute' && (abEl.innerText || '').trim().length > 0) {
+                                if (abEl.querySelector('h1, h2')) {
+                                    hasAbsHeading = true;
+                                    break;
+                                }
+                                absTextCount++;
+                                if (absTextCount >= 2) break;
+                            }
+                        }
+                        if (absTextCount >= 2 && !hasAbsHeading) {
+                            arEl.dataset.xtchAnnotatedGraphic = '1';
+                            annotatedRoots.push(arEl);
+                        }
+                    }
+
+                    function isInsideAnnotatedGraphic(el) {
+                        if (!el) return false;
+                        if (el.dataset && el.dataset.xtchAnnotatedGraphic === '1') return true;
+                        return !!(el.closest && el.closest('[data-xtch-annotated-graphic="1"]'));
+                    }
+
+                    var floatEls = document.querySelectorAll('aside, div, section');
+                    for (var fli = 0; fli < floatEls.length; fli++) {
+                        var flEl = floatEls[fli];
+                        var flCs = window.getComputedStyle(flEl);
+                        if (flCs.float === 'left' || flCs.float === 'right') {
+                            var flR = flEl.getBoundingClientRect();
+                            if (flR.width >= pageW * 0.45 && !flEl.closest('figure')) {
+                                flEl.style.setProperty('float', 'none', 'important');
+                                flEl.style.setProperty('width', '100%', 'important');
+                                flEl.style.setProperty('max-width', '100%', 'important');
+                                flEl.style.setProperty('margin-left', '0px', 'important');
+                                flEl.style.setProperty('margin-right', '0px', 'important');
+                            }
+                        }
                     }
 
                     var clampTargets = document.querySelectorAll('main, article, section, header, footer, aside, div, p, h1, h2, h3, h4, h5, h6, figure, blockquote, pre, ul, ol, li, dl, dt, dd, span, a, code, figcaption, label, button, img, picture, svg, video, table, td, th');
                     for (var ci = 0; ci < clampTargets.length; ci++) {
                         var celClamp = clampTargets[ci];
+                        if (isClippedHorizontallyByAncestor(celClamp)) continue;
                         var crClamp = celClamp.getBoundingClientRect();
                         var ccsClamp = null;
+                        var inAnnotated = isInsideAnnotatedGraphic(celClamp);
                         if (crClamp.width > 2 && crClamp.height > 2 && (crClamp.right > pageW + 1 || crClamp.left < -1)) {
                             ccsClamp = window.getComputedStyle(celClamp);
                             if (ccsClamp.display !== 'none' && ccsClamp.visibility !== 'hidden') {
-                                if ((parseFloat(ccsClamp.marginLeft) || 0) < 0) {
-                                    celClamp.style.setProperty('margin-left', '0px', 'important');
-                                }
-                                if ((parseFloat(ccsClamp.marginRight) || 0) < 0) {
-                                    celClamp.style.setProperty('margin-right', '0px', 'important');
-                                }
-                                if (crClamp.left < -1 && ccsClamp.position === 'relative' && (parseFloat(ccsClamp.left) || 0) < 0) {
-                                    celClamp.style.setProperty('left', '0px', 'important');
-                                }
-                                if (ccsClamp.whiteSpace === 'nowrap') {
-                                    celClamp.style.setProperty('white-space', 'normal', 'important');
-                                } else if (ccsClamp.whiteSpace === 'pre') {
-                                    celClamp.style.setProperty('white-space', 'pre-wrap', 'important');
+                                var tagClamp = (celClamp.tagName || '').toLowerCase();
+                                var isAbsAnnotated = inAnnotated && ccsClamp.position === 'absolute';
+                                if (!isAbsAnnotated) {
+                                    if ((parseFloat(ccsClamp.marginLeft) || 0) < 0) {
+                                        celClamp.style.setProperty('margin-left', '0px', 'important');
+                                    }
+                                    if ((parseFloat(ccsClamp.marginRight) || 0) < 0) {
+                                        celClamp.style.setProperty('margin-right', '0px', 'important');
+                                    }
+                                    if (crClamp.left < -1 && ccsClamp.position === 'relative' && (parseFloat(ccsClamp.left) || 0) < 0) {
+                                        celClamp.style.setProperty('left', '0px', 'important');
+                                    }
+                                    if (ccsClamp.whiteSpace === 'nowrap') {
+                                        celClamp.style.setProperty('white-space', 'normal', 'important');
+                                    } else if (ccsClamp.whiteSpace === 'pre') {
+                                        celClamp.style.setProperty('white-space', 'pre-wrap', 'important');
+                                    }
                                 }
                                 celClamp.style.setProperty('box-sizing', 'border-box', 'important');
                                 celClamp.style.setProperty('min-width', '0px', 'important');
                                 celClamp.style.setProperty('max-width', '100%', 'important');
-                                var tagClamp = (celClamp.tagName || '').toLowerCase();
+                                if (tagClamp === 'svg') {
+                                    celClamp.style.setProperty('height', 'auto', 'important');
+                                } else if (tagClamp === 'img' && ccsClamp.position !== 'absolute' &&
+                                    ccsClamp.objectFit !== 'cover' && ccsClamp.objectFit !== 'contain' &&
+                                    celClamp.naturalWidth > 0 && celClamp.naturalHeight > 0) {
+                                    var natRatio = celClamp.naturalWidth / celClamp.naturalHeight;
+                                    var renRatio = crClamp.width / Math.max(1, crClamp.height);
+                                    if (Math.abs(natRatio - renRatio) / Math.max(0.1, natRatio) > 0.12) {
+                                        celClamp.style.setProperty('height', 'auto', 'important');
+                                    }
+                                }
                                 if (tagClamp === 'table' && crClamp.right > pageW + 1) {
                                     celClamp.style.setProperty('table-layout', 'fixed', 'important');
                                     celClamp.style.setProperty('width', '100%', 'important');
                                 }
-                                if (crClamp.right > pageW + 1) {
+                                if (crClamp.right > pageW + 1 && !isAbsAnnotated) {
                                     var pClamp = celClamp.parentElement;
                                     if (pClamp && pClamp !== document.body && pClamp !== document.documentElement) {
                                         var pCsClamp = window.getComputedStyle(pClamp);
@@ -1500,6 +2390,194 @@ object WebPageXtchRenderer {
                         if (count === 0 || (alphaSum / count) < 0.5) return null;
                         return sum / count;
                     }
+
+                    // Universal, conservative pruning of global footers and trailing recommendation/comment widgets
+                    try {
+                        var nonContentAttrRe = /(?:^|[-_\s])(related|recommend\w*|recirc\w*|more-in|more-from|more-stories|more-articles|read-next|up-next|keep-reading|editors?-picks?|most-popular|most-read|trending|comments?|disqus|outbrain|taboola|newsletter|subscribe-box|site-footer|page-footer|global-footer|share-tools|social-share)(?=$|[-_\s])/i;
+                        var strongNonContentAttrRe = /(?:^|[-_\s])(comments?|disqus|newsletter|subscribe-box|site-footer|page-footer|global-footer|share-tools|social-share|outbrain|taboola|recirc\w*)(?=$|[-_\s])/i;
+                        var recHeadingRe = /^(?:more\s+(?:in|from|on|stories|articles|like\s+this)|related(?:\s+(?:articles|stories|posts|topics|content))?|recommended(?:\s+for\s+you)?|read\s+next|up\s+next|keep\s+reading|most\s+(?:popular|read)|trending(?:\s+now)?|editors?['’]?\s*picks?|comments?|join\s+the\s+conversation|mehr\s+(?:zum\s+thema|dazu|artikel|beitr[äa]ge)|das\s+k[öo]nnte\s+sie\s+auch\s+interessieren|weitere\s+(?:artikel|beitr[äa]ge|meldungen)|verwandte\s+(?:artikel|themen)|lesenswert|meistgelesen|kommentare?)\b/i;
+                        var strongRecHeadingRe = /^(?:comments?|kommentare?|join\s+the\s+conversation)\b/i;
+                        var wikiKeepHeadingRe = /^(?:see\s+also|references|further\s+reading|external\s+links|siehe\s+auch|einzelnachweise|weblinks)\b/i;
+
+                        function getSemanticAttrString(el) {
+                            return [
+                                el.id || '',
+                                typeof el.className === 'string' ? el.className : '',
+                                el.getAttribute ? (el.getAttribute('data-testid') || '') : '',
+                                el.getAttribute ? (el.getAttribute('aria-label') || '') : '',
+                                el.getAttribute ? (el.getAttribute('role') || '') : ''
+                            ].join(' ');
+                        }
+
+                        function measureProseStats(rootEl) {
+                            var totalText = (rootEl.innerText || '').trim();
+                            var totalLen = totalText.length;
+                            var links = rootEl.querySelectorAll('a');
+                            var linkTextLen = 0;
+                            var longLinkCount = 0;
+                            for (var li = 0; li < links.length; li++) {
+                                var lt = (links[li].innerText || '').trim().length;
+                                if (lt > 0) {
+                                    linkTextLen += lt;
+                                    if (lt >= 15) longLinkCount++;
+                                }
+                            }
+                            var pEls = rootEl.querySelectorAll('p');
+                            var nonLinkPChars = 0;
+                            for (var pi = 0; pi < pEls.length; pi++) {
+                                var pEl = pEls[pi];
+                                var pTotal = (pEl.innerText || '').trim().length;
+                                if (pTotal === 0) continue;
+                                var pLinks = pEl.querySelectorAll('a');
+                                var pLinkLen = 0;
+                                for (var pli = 0; pli < pLinks.length; pli++) {
+                                    pLinkLen += (pLinks[pli].innerText || '').trim().length;
+                                }
+                                nonLinkPChars += Math.max(0, pTotal - pLinkLen);
+                            }
+                            return {
+                                totalTextLen: totalLen,
+                                nonLinkTotalChars: Math.max(0, totalLen - linkTextLen),
+                                linkTextLen: linkTextLen,
+                                nonLinkPChars: nonLinkPChars,
+                                linkCount: links.length,
+                                longLinkCount: longLinkCount,
+                                linkDensity: totalLen > 0 ? (linkTextLen / totalLen) : 0
+                            };
+                        }
+
+                        function getFirstHeadingText(el) {
+                            var h = el.querySelector('h2, h3, h4, h5, h6');
+                            if (!h) return '';
+                            var txt = (h.innerText || '').trim();
+                            return txt.length <= 70 ? txt : '';
+                        }
+
+                        var docStats = document.body ? measureProseStats(document.body) : { nonLinkPChars: 0 };
+                        var docPChars = docStats.nonLinkPChars;
+
+                        // Rule A: Global footer landmarks (<footer> / [role="contentinfo"])
+                        var footerNodes = document.querySelectorAll('footer, [role="contentinfo"]');
+                        for (var fi = 0; fi < footerNodes.length; fi++) {
+                            var fEl = footerNodes[fi];
+                            var fRole = (fEl.getAttribute && fEl.getAttribute('role') || '').toLowerCase();
+                            if (fEl.closest && fEl.closest('article') && fRole !== 'contentinfo') continue;
+                            if (fEl.querySelector('main, article, h1')) continue;
+                            var fStats = measureProseStats(fEl);
+                            if (docPChars > 0 && fStats.nonLinkPChars > docPChars * 0.40) continue;
+                            fEl.style.setProperty('display', 'none', 'important');
+                        }
+
+                        // Identify unambiguous single primary <article>
+                        var articleNodes = document.querySelectorAll('article');
+                        var bestArticle = null;
+                        var bestArticleStats = null;
+                        for (var ai = 0; ai < articleNodes.length; ai++) {
+                            var aEl = articleNodes[ai];
+                            if (aEl.parentElement && aEl.parentElement.closest && aEl.parentElement.closest('article, nav, aside, footer')) continue;
+                            var aCs = window.getComputedStyle(aEl);
+                            if (aCs.display === 'none' || aCs.visibility === 'hidden') continue;
+                            var aStats = measureProseStats(aEl);
+                            if (!bestArticleStats || aStats.nonLinkPChars > bestArticleStats.nonLinkPChars) {
+                                bestArticle = aEl;
+                                bestArticleStats = aStats;
+                            }
+                        }
+
+                        var primaryArticle = null;
+                        var primaryRect = null;
+                        if (bestArticle && bestArticleStats &&
+                            (bestArticleStats.nonLinkPChars >= 450 || bestArticleStats.nonLinkTotalChars >= 600) &&
+                            (docPChars === 0 || bestArticleStats.nonLinkPChars >= docPChars * 0.50)) {
+                            primaryArticle = bestArticle;
+                            primaryRect = primaryArticle.getBoundingClientRect();
+                        }
+
+                        // Rule B: Trailing non-article siblings strictly after primary <article>
+                        if (primaryArticle && primaryRect) {
+                            var curAnc = primaryArticle;
+                            while (curAnc && curAnc !== document.body && curAnc !== document.documentElement) {
+                                var sib = curAnc.nextElementSibling;
+                                while (sib) {
+                                    var nextSib = sib.nextElementSibling;
+                                    var sCs = window.getComputedStyle(sib);
+                                    if (sCs.display !== 'none' && sCs.visibility !== 'hidden') {
+                                        var sRect = sib.getBoundingClientRect();
+                                        if (sRect.top >= primaryRect.bottom - 16 && !sib.querySelector('h1, main')) {
+                                            var sStats = measureProseStats(sib);
+                                            if (!(sStats.nonLinkPChars >= 500 && sStats.linkDensity < 0.30)) {
+                                                var sTag = (sib.tagName || '').toLowerCase();
+                                                var sRole = (sib.getAttribute && sib.getAttribute('role') || '').toLowerCase();
+                                                var sAttrs = getSemanticAttrString(sib);
+                                                var sHeading = getFirstHeadingText(sib);
+                                                var isLandmark = sTag === 'footer' || sTag === 'aside' || sTag === 'nav' ||
+                                                    sRole === 'contentinfo' || sRole === 'complementary' || sRole === 'navigation';
+                                                var isLinkHeavy = (sStats.linkDensity >= 0.38 && sStats.linkCount >= 2) ||
+                                                    (sStats.longLinkCount >= 2 && sStats.nonLinkPChars < 350);
+                                                var isRecHeading = sHeading && !wikiKeepHeadingRe.test(sHeading) && recHeadingRe.test(sHeading);
+                                                if (isLandmark || isLinkHeavy || nonContentAttrRe.test(sAttrs) || isRecHeading) {
+                                                    sib.style.setProperty('display', 'none', 'important');
+                                                }
+                                            }
+                                        }
+                                    }
+                                    sib = nextSib;
+                                }
+                                curAnc = curAnc.parentElement;
+                            }
+                        }
+
+                        // Rule C: Trailing recommendation/comment/newsletter modules inside <article> or <main>
+                        var scopeRoot = primaryArticle || document.querySelector('main') || document.body;
+                        if (scopeRoot) {
+                            var scopeRect = scopeRoot.getBoundingClientRect();
+                            var lastProseBottom = -1e9;
+                            var scopePs = scopeRoot.querySelectorAll('p');
+                            for (var spi = 0; spi < scopePs.length; spi++) {
+                                var spEl = scopePs[spi];
+                                var spTotal = (spEl.innerText || '').trim().length;
+                                if (spTotal < 80) continue;
+                                var spLinks = spEl.querySelectorAll('a');
+                                var spLinkLen = 0;
+                                for (var spli = 0; spli < spLinks.length; spli++) {
+                                    spLinkLen += (spLinks[spli].innerText || '').trim().length;
+                                }
+                                if ((spTotal - spLinkLen) >= 80) {
+                                    var spBot = spEl.getBoundingClientRect().bottom;
+                                    if (spBot > lastProseBottom) lastProseBottom = spBot;
+                                }
+                            }
+                            var modCands = scopeRoot.querySelectorAll('section, aside, div, nav, footer');
+                            for (var mi = 0; mi < modCands.length; mi++) {
+                                var mEl = modCands[mi];
+                                if (mEl.style.display === 'none') continue;
+                                var mCs = window.getComputedStyle(mEl);
+                                if (mCs.display === 'none' || mCs.visibility === 'hidden') continue;
+                                if (mEl.querySelector('h1, main, article')) continue;
+                                if (mEl.closest && mEl.closest('figure, blockquote, pre, table')) continue;
+                                var mRect = mEl.getBoundingClientRect();
+                                var inLowerHalf = primaryRect
+                                    ? (mRect.top >= primaryRect.top + primaryRect.height * 0.45)
+                                    : (mRect.top > pageH * 0.75);
+                                var nearOrAfterProseEnd = lastProseBottom > -1e8 && mRect.top >= lastProseBottom - 24;
+                                if (!inLowerHalf && !nearOrAfterProseEnd) continue;
+                                var mStats = measureProseStats(mEl);
+                                if (mStats.nonLinkPChars >= 400) continue;
+                                var mAttrs = getSemanticAttrString(mEl);
+                                var mHeading = getFirstHeadingText(mEl);
+                                var mTag = (mEl.tagName || '').toLowerCase();
+                                var mRole = (mEl.getAttribute && mEl.getAttribute('role') || '').toLowerCase();
+                                var attrMatch = nonContentAttrRe.test(mAttrs) && (mStats.linkCount >= 2 || strongNonContentAttrRe.test(mAttrs));
+                                var headingMatch = mHeading && !wikiKeepHeadingRe.test(mHeading) && recHeadingRe.test(mHeading) &&
+                                    (mStats.linkCount >= 2 || strongRecHeadingRe.test(mHeading));
+                                var compMatch = (mTag === 'aside' || mRole === 'complementary') &&
+                                    nearOrAfterProseEnd && mStats.linkCount >= 2 && mStats.linkDensity >= 0.40;
+                                if (attrMatch || headingMatch || compMatch) {
+                                    mEl.style.setProperty('display', 'none', 'important');
+                                }
+                            }
+                        }
+                    } catch (eTail) {}
 
                     var allElsPre = document.querySelectorAll('*');
                     if (!document.documentElement.dataset.xtchOrigScanned) {
@@ -1625,7 +2703,7 @@ object WebPageXtchRenderer {
                         'h1, h2, h3, h4, h5, h6, span, a, strong, em, b, i, small, time, label, ' +
                         'code, pre, cite, q, mark, summary { ' +
                         'color: ' + textHex + ' !important; -webkit-text-fill-color: ' + textHex + ' !important; ' +
-                        'text-shadow: none !important; opacity: 1 !important; ' +
+                        'text-shadow: none !important; ' +
                         'mask-image: none !important; -webkit-mask-image: none !important; } ' +
                         'div, button, address, caption, legend, del, ins, sub, sup, abbr, dfn, kbd, samp, var { ' +
                         'color: ' + textHex + ' !important; -webkit-text-fill-color: ' + textHex + ' !important; ' +
@@ -1640,6 +2718,84 @@ object WebPageXtchRenderer {
 
                     if (document.body) { void document.body.offsetHeight; }
 
+                    // Unlock scroll-locked root/body (CMP/modal classes & inline locks) and inner full-viewport scroll wrappers
+                    try {
+                        var lockClsRe = /(?:^|\s)(sp-message-open|swg-disable-scroll|fides-no-scroll|no-?scroll|scroll-?lock[\w-]*|modal-open|overflow-hidden|is-locked)(?=\s|$)/gi;
+                        var rootNodes = [document.documentElement, document.body];
+                        for (var rni = 0; rni < rootNodes.length; rni++) {
+                            var rn = rootNodes[rni];
+                            if (!rn) continue;
+                            if (typeof rn.className === 'string' && lockClsRe.test(rn.className)) {
+                                rn.className = rn.className.replace(lockClsRe, ' ').replace(/\s+/g, ' ').trim();
+                            }
+                            rn.style.setProperty('position', 'static', 'important');
+                            rn.style.setProperty('top', 'auto', 'important');
+                            rn.style.setProperty('left', 'auto', 'important');
+                            rn.style.setProperty('overflow-x', 'clip', 'important');
+                            rn.style.setProperty('overflow-y', rni === 0 ? 'auto' : 'visible', 'important');
+                            rn.style.setProperty('height', 'auto', 'important');
+                            rn.style.setProperty('max-height', 'none', 'important');
+                        }
+                        var mainAnchor = document.querySelector('main, article, h1');
+                        var ancScroll = mainAnchor ? mainAnchor.parentElement : null;
+                        while (ancScroll && ancScroll !== document.body && ancScroll !== document.documentElement) {
+                            var asc = window.getComputedStyle(ancScroll);
+                            if ((asc.overflowY === 'auto' || asc.overflowY === 'scroll' || asc.overflowY === 'hidden') &&
+                                ancScroll.scrollHeight > ancScroll.clientHeight + 80 &&
+                                ancScroll.getBoundingClientRect().height <= pageH * 1.15) {
+                                ancScroll.style.setProperty('height', 'auto', 'important');
+                                ancScroll.style.setProperty('max-height', 'none', 'important');
+                                ancScroll.style.setProperty('overflow-y', 'visible', 'important');
+                            }
+                            ancScroll = ancScroll.parentElement;
+                        }
+                    } catch (eScrollUnlock) {}
+
+                    // Hide collapsed interactive dropdowns/menus/dialogs (e.g. aria-expanded="false" controlled popovers)
+                    try {
+                        var triggers = document.querySelectorAll('[aria-expanded="false"][aria-controls]');
+                        for (var tri = 0; tri < triggers.length; tri++) {
+                            var ctrlIds = (triggers[tri].getAttribute('aria-controls') || '').trim().split(/\s+/);
+                            for (var cii = 0; cii < ctrlIds.length; cii++) {
+                                if (!ctrlIds[cii]) continue;
+                                var targetMenu = document.getElementById(ctrlIds[cii]);
+                                if (targetMenu) {
+                                    var tmCs = window.getComputedStyle(targetMenu);
+                                    var tmRole = (targetMenu.getAttribute('role') || '').toLowerCase();
+                                    if (tmCs.position === 'absolute' || tmCs.position === 'fixed' ||
+                                        tmRole === 'menu' || tmRole === 'listbox' || tmRole === 'dialog') {
+                                        targetMenu.style.setProperty('display', 'none', 'important');
+                                    }
+                                }
+                            }
+                        }
+                        var hiddenOverlays = document.querySelectorAll('[role="menu"], [role="dialog"][aria-hidden="true"], [aria-hidden="true"]');
+                        for (var hoi = 0; hoi < hiddenOverlays.length; hoi++) {
+                            var hoEl = hiddenOverlays[hoi];
+                            if (hoEl.tagName === 'BODY' || hoEl.tagName === 'HTML') continue;
+                            var hoCs = window.getComputedStyle(hoEl);
+                            var hoRole = (hoEl.getAttribute('role') || '').toLowerCase();
+                            var hoOp = parseFloat(hoCs.opacity || '1');
+                            if (hoRole === 'menu' && (hoCs.position === 'absolute' || hoCs.position === 'fixed')) {
+                                hoEl.style.setProperty('display', 'none', 'important');
+                            } else if (hoEl.getAttribute('aria-hidden') === 'true' &&
+                                (hoCs.position === 'absolute' || hoCs.position === 'fixed') &&
+                                ((!isNaN(hoOp) && hoOp <= 0.05) || hoCs.visibility === 'hidden')) {
+                                hoEl.style.setProperty('display', 'none', 'important');
+                            }
+                        }
+                        var readableEls = document.querySelectorAll('p, li, dt, dd, blockquote, figcaption, h1, h2, h3, h4, h5, h6, span, a');
+                        for (var rbi = 0; rbi < readableEls.length; rbi++) {
+                            var rbEl = readableEls[rbi];
+                            if (isInsideAnnotatedGraphic(rbEl)) continue;
+                            var rbCs = window.getComputedStyle(rbEl);
+                            var rbOp = parseFloat(rbCs.opacity || '1');
+                            if (!isNaN(rbOp) && rbOp >= 0.35 && rbOp < 0.95) {
+                                rbEl.style.setProperty('opacity', '1', 'important');
+                            }
+                        }
+                    } catch (eOv) {}
+
                     var defaultPageRgb = isInverted ? [0, 0, 0] : [255, 255, 255];
                     function findNearestOpaqueRgb(node) {
                         var cur = node ? node.parentElement : null;
@@ -1651,8 +2807,8 @@ object WebPageXtchRenderer {
                         return defaultPageRgb;
                     }
 
-                    var bannerRe = /(cookie|consent|onetrust|didomi|gdpr|cmp-|CybotCookiebot|privacy-banner|modal-backdrop|paywall-overlay|interstitial|sticky-nav|floating-nav|smartbanner|app-banner|install-banner|donate-banner|frb-nag|mw-dismissable-notice|site-notice|app-promo)/i;
-                    var adSlotRe = /(^|[-_\s])(ad-slot|adslot|advert|leaderboard|dfp-ad|taboola|outbrain|ad-banner)([-_\s]|$)/i;
+                    var bannerRe = /(cookie|consent|onetrust|didomi|gdpr|cmp-|CybotCookiebot|privacy-banner|modal-backdrop|paywall-overlay|interstitial|sticky-nav|floating-nav|smartbanner|app-banner|install-banner|donate-banner|frb-nag|mw-dismissable-notice|site-notice|app-promo|sp_message|sp-message|sourcepoint|fides|qc-cmp|truste|trustarc|usercentrics|swg-dialog|exit-intent|newsletter-modal|kiosq|paywall-locker)/i;
+                    var adSlotRe = /(^|[-_\s])(ad-slot|adslot|advert|leaderboard|dfp-ad|taboola|outbrain|ad-banner|bordeaux-slot|place-ad|ad-unit|sponsor-wrapper)([-_\s]|$)/i;
                     var appPromptBtnRe = /(installieren|install app|open in app|get the app|download app)/i;
                     var appTextRe = /(has an app|mobile app|our free app|wikipedia-app|app gibt)/i;
                     var allEls = document.querySelectorAll('*');
@@ -1665,8 +2821,12 @@ object WebPageXtchRenderer {
                         var textLen = (el.innerText || '').trim().length;
                         if (cs.position === 'fixed') {
                             var fRect = el.getBoundingClientRect();
-                            if (fRect.height < pageH * 0.85) {
-                                // Hide floating fixed overlays/navbars so they never jump into Page 1
+                            var isModalOrCmp = bannerRe.test(idCls) ||
+                                el.getAttribute('role') === 'dialog' ||
+                                el.getAttribute('aria-modal') === 'true' ||
+                                !el.querySelector('main, article, h1');
+                            if (fRect.height < pageH * 0.85 || isModalOrCmp) {
+                                // Hide floating fixed overlays/navbars and full-screen CMP/paywall/newsletter modals
                                 el.style.setProperty('display', 'none', 'important');
                             } else {
                                 el.style.setProperty('position', 'relative', 'important');
@@ -1686,8 +2846,19 @@ object WebPageXtchRenderer {
                             if (bRect.height < pageH * 0.85 && (cs.position === 'absolute' || (cs.zIndex && parseInt(cs.zIndex, 10) > 100) || (!el.closest('article') && bRect.top < pageH * 0.7))) {
                                 el.style.setProperty('display', 'none', 'important');
                             }
-                        } else if (adSlotRe.test(idCls) && textLen < 40 && !el.querySelector('main, article')) {
-                            el.style.setProperty('display', 'none', 'important');
+                        } else if (adSlotRe.test(idCls) && textLen < 50 && !el.querySelector('main, article, h1, p:not(:empty)')) {
+                            var hasRealImg = false;
+                            var adImgs = el.querySelectorAll('img');
+                            for (var aii = 0; aii < adImgs.length; aii++) {
+                                var air = adImgs[aii].getBoundingClientRect();
+                                if (air.width >= 40 && air.height >= 40 && adImgs[aii].complete && adImgs[aii].naturalWidth >= 40) {
+                                    hasRealImg = true;
+                                    break;
+                                }
+                            }
+                            if (!hasRealImg) {
+                                el.style.setProperty('display', 'none', 'important');
+                            }
                         } else if ((tag === 'div' || tag === 'section' || tag === 'aside') && textLen > 0 && textLen < 520 && !el.closest('main, article') && !el.querySelector('main, article, h1')) {
                             var pRect = el.getBoundingClientRect();
                             var pTxt = el.innerText || '';
@@ -1845,6 +3016,328 @@ object WebPageXtchRenderer {
                             }
                         }
                     }
+
+                    // 0) Un-stack full-viewport hero containers with position:absolute headlines overlaid over media
+                    try {
+                        var heroUnstackCands = document.querySelectorAll('div, section, header, figure');
+                        for (var hui = 0; hui < heroUnstackCands.length; hui++) {
+                            var huEl = heroUnstackCands[hui];
+                            var huTag = (huEl.tagName || '').toLowerCase();
+                            if (huTag === 'body' || huTag === 'html' || huTag === 'main' || huTag === 'article') continue;
+                            if (huEl.dataset && huEl.dataset.xtchAnnotatedGraphic === '1') continue;
+                            var huCs = window.getComputedStyle(huEl);
+                            if ((huCs.position !== 'relative' && huCs.position !== 'sticky') ||
+                                huCs.display === 'none' || huCs.visibility === 'hidden') continue;
+                            var huRect = huEl.getBoundingClientRect();
+                            var huCssH = parseFloat(huCs.height) || 0;
+                            var huMinH = parseFloat(huCs.minHeight) || 0;
+                            if (huRect.width < pageW * 0.70 ||
+                                (huRect.height < pageH * 0.70 && huCssH < pageH * 0.70 && huMinH < pageH * 0.70)) {
+                                continue;
+                            }
+                            var huHasLargeMedia = false;
+                            var huMediaList = huEl.querySelectorAll('img, video, canvas, picture');
+                            for (var hmi = 0; hmi < huMediaList.length; hmi++) {
+                                var hmr = huMediaList[hmi].getBoundingClientRect();
+                                if (hmr.width >= pageW * 0.55 && hmr.height >= 100) {
+                                    huHasLargeMedia = true;
+                                    break;
+                                }
+                            }
+                            if (!huHasLargeMedia) continue;
+
+                            var huOverlays = [];
+                            var huSmallAbsCount = 0;
+                            var huHasRealHeadline = false;
+                            var huAbsNodes = huEl.querySelectorAll('div, header, h1, h2, h3, p');
+                            for (var hai = 0; hai < huAbsNodes.length; hai++) {
+                                var haEl = huAbsNodes[hai];
+                                if (haEl.closest && haEl.closest('article') && !huEl.closest('article')) continue;
+                                var haCs = window.getComputedStyle(haEl);
+                                if (haCs.position !== 'absolute') continue;
+                                var haTxt = (haEl.innerText || '').trim();
+                                if (!haTxt) continue;
+                                var haTag = (haEl.tagName || '').toLowerCase();
+                                var haFs = parseFloat(haCs.fontSize) || 14;
+                                var hasHdrChild = !!haEl.querySelector('h1, h2, h3');
+                                if (hasHdrChild || haTag === 'h1' || haTag === 'h2' || haTag === 'h3') {
+                                    huHasRealHeadline = true;
+                                    huOverlays.push(haEl);
+                                } else if (haTxt.length >= 12 && haFs >= 20) {
+                                    huOverlays.push(haEl);
+                                } else {
+                                    huSmallAbsCount++;
+                                }
+                            }
+                            if (huOverlays.length === 0) continue;
+                            if (huSmallAbsCount >= 3 && !huHasRealHeadline) continue;
+
+                            huEl.dataset.xtchHeroUnstacked = '1';
+                            huEl.style.setProperty('height', 'auto', 'important');
+                            huEl.style.setProperty('min-height', '0px', 'important');
+                            huEl.style.setProperty('max-height', 'none', 'important');
+                            huEl.style.setProperty('overflow', 'visible', 'important');
+
+                            var huParentDark = huEl.classList && huEl.classList.contains('__xtch_dark_bg');
+                            for (var hoIdx = 0; hoIdx < huOverlays.length; hoIdx++) {
+                                var hoNode = huOverlays[hoIdx];
+                                hoNode.style.setProperty('position', 'relative', 'important');
+                                hoNode.style.setProperty('top', 'auto', 'important');
+                                hoNode.style.setProperty('left', 'auto', 'important');
+                                hoNode.style.setProperty('right', 'auto', 'important');
+                                hoNode.style.setProperty('bottom', 'auto', 'important');
+                                hoNode.style.setProperty('transform', 'none', 'important');
+                                hoNode.style.setProperty('width', 'auto', 'important');
+                                hoNode.style.setProperty('max-width', '100%', 'important');
+                                hoNode.style.setProperty('margin', '14px auto 12px auto', 'important');
+                                if (!huParentDark) {
+                                    hoNode.classList.remove('__xtch_dark_bg');
+                                    var hoDarkKids = hoNode.querySelectorAll('.__xtch_dark_bg');
+                                    for (var hdk = 0; hdk < hoDarkKids.length; hdk++) {
+                                        hoDarkKids[hdk].classList.remove('__xtch_dark_bg');
+                                    }
+                                }
+                            }
+
+                            var huWrapNodes = huEl.querySelectorAll('div, figure');
+                            for (var hwi = 0; hwi < huWrapNodes.length; hwi++) {
+                                var hwEl = huWrapNodes[hwi];
+                                if (hwEl.querySelector('p + p, article')) continue;
+                                var hwCs = window.getComputedStyle(hwEl);
+                                var hwH = parseFloat(hwCs.height) || 0;
+                                var hwMinH = parseFloat(hwCs.minHeight) || 0;
+                                if (hwH >= pageH * 0.65 || hwMinH >= pageH * 0.65 || (hwCs.aspectRatio && hwCs.aspectRatio !== 'auto')) {
+                                    hwEl.style.setProperty('height', 'auto', 'important');
+                                    hwEl.style.setProperty('min-height', '0px', 'important');
+                                    hwEl.style.setProperty('aspect-ratio', 'auto', 'important');
+                                }
+                            }
+
+                            var huMediaFix = huEl.querySelectorAll('img, canvas, video');
+                            for (var hmfi = 0; hmfi < huMediaFix.length; hmfi++) {
+                                var hmfEl = huMediaFix[hmfi];
+                                var hmfCs = window.getComputedStyle(hmfEl);
+                                var hmfR = hmfEl.getBoundingClientRect();
+                                if (hmfR.width >= pageW * 0.45 && (hmfCs.position === 'absolute' || hmfR.height >= pageH * 0.65)) {
+                                    hmfEl.style.setProperty('position', 'relative', 'important');
+                                    hmfEl.style.setProperty('top', 'auto', 'important');
+                                    hmfEl.style.setProperty('left', 'auto', 'important');
+                                    hmfEl.style.setProperty('width', '100%', 'important');
+                                    hmfEl.style.setProperty('height', 'auto', 'important');
+                                    hmfEl.style.setProperty('max-width', '100%', 'important');
+                                    hmfEl.style.setProperty('display', 'block', 'important');
+                                    hmfEl.style.setProperty('margin', '0 auto', 'important');
+                                }
+                            }
+
+                            var huScrims = huEl.querySelectorAll('div');
+                            for (var hsi = 0; hsi < huScrims.length; hsi++) {
+                                var hsEl = huScrims[hsi];
+                                var hsCs = window.getComputedStyle(hsEl);
+                                if (hsCs.position === 'absolute' && (hsEl.innerText || '').trim().length === 0 &&
+                                    !hsEl.querySelector('img, svg, canvas, video') &&
+                                    hsEl.getBoundingClientRect().height >= 80) {
+                                    hsEl.style.setProperty('display', 'none', 'important');
+                                }
+                            }
+                        }
+                    } catch (eHeroUnstack) {}
+
+                    // 1) Gentle proportional max-height cap for tall media so images and text share pages cleanly
+                    var maxMediaDisplayH = Math.max(240, Math.floor(pageH * 0.62));
+                    var mediaCapEls = document.querySelectorAll('img, video, canvas, svg');
+                    for (var mci = 0; mci < mediaCapEls.length; mci++) {
+                        var melCap = mediaCapEls[mci];
+                        if (isInsideAnnotatedGraphic(melCap)) continue;
+                        var mTagCap = (melCap.tagName || '').toLowerCase();
+                        var mcsCap = window.getComputedStyle(melCap);
+                        if (mcsCap.display === 'none' || mcsCap.visibility === 'hidden') continue;
+                        var mrCap = melCap.getBoundingClientRect();
+                        if (mTagCap === 'svg' && mrCap.width < pageW * 0.45) continue;
+                        if (mrCap.height <= maxMediaDisplayH || mrCap.width < pageW * 0.30) continue;
+                        if ((mrCap.height / Math.max(1, mrCap.width)) >= 2.2 && mrCap.height > pageH * 1.15) continue;
+                        if (mcsCap.position === 'absolute') {
+                            var ancCap = melCap.parentElement;
+                            var ratioBox = null;
+                            for (var stepCap = 0; stepCap < 3 && ancCap && ancCap !== document.body; stepCap++) {
+                                var acsCap = window.getComputedStyle(ancCap);
+                                if (acsCap.position !== 'static') {
+                                    var arCap = ancCap.getBoundingClientRect();
+                                    var aTxtLen = (ancCap.innerText || '').trim().length;
+                                    if (aTxtLen <= 40 && !ancCap.querySelector('p, h1, h2, h3, article') &&
+                                        arCap.height >= mrCap.height * 0.85 && arCap.height <= mrCap.height * 1.35) {
+                                        ratioBox = ancCap;
+                                        break;
+                                    }
+                                }
+                                ancCap = ancCap.parentElement;
+                            }
+                            if (ratioBox) {
+                                ratioBox.style.setProperty('max-height', maxMediaDisplayH + 'px', 'important');
+                                ratioBox.style.setProperty('height', maxMediaDisplayH + 'px', 'important');
+                                ratioBox.style.setProperty('min-height', '0px', 'important');
+                                ratioBox.style.setProperty('padding-top', '0px', 'important');
+                                ratioBox.style.setProperty('padding-bottom', '0px', 'important');
+                                ratioBox.style.setProperty('aspect-ratio', 'auto', 'important');
+                                melCap.style.setProperty('width', '100%', 'important');
+                                melCap.style.setProperty('height', '100%', 'important');
+                                melCap.style.setProperty('display', 'block', 'important');
+                            melCap.style.setProperty('max-height', maxMediaDisplayH + 'px', 'important');
+                                melCap.style.setProperty('object-fit', 'contain', 'important');
+                            }
+                        } else if (mcsCap.position !== 'fixed') {
+                            melCap.style.setProperty('display', 'block', 'important');
+                            melCap.style.setProperty('max-height', maxMediaDisplayH + 'px', 'important');
+                            melCap.style.setProperty('height', 'auto', 'important');
+                            melCap.style.setProperty('width', 'auto', 'important');
+                            melCap.style.setProperty('max-width', '100%', 'important');
+                            melCap.style.setProperty('object-fit', 'contain', 'important');
+                            melCap.style.setProperty('margin-left', 'auto', 'important');
+                            melCap.style.setProperty('margin-right', 'auto', 'important');
+                            var directW = melCap.parentElement;
+                            if (directW && (directW.tagName || '').toLowerCase() === 'picture' && directW.parentElement) {
+                                directW = directW.parentElement;
+                            }
+                            if (directW && directW !== document.body && directW !== document.documentElement) {
+                                var wcsCap = window.getComputedStyle(directW);
+                                var hasRigidH = (parseFloat(wcsCap.height) || 0) > maxMediaDisplayH + 8 ||
+                                    (parseFloat(wcsCap.minHeight) || 0) > maxMediaDisplayH + 8 ||
+                                    (wcsCap.aspectRatio && wcsCap.aspectRatio !== 'auto');
+                                if (hasRigidH && !directW.querySelector('p + p, h1, h2, h3, article')) {
+                                    directW.style.setProperty('height', 'auto', 'important');
+                                    directW.style.setProperty('min-height', '0px', 'important');
+                                    directW.style.setProperty('aspect-ratio', 'auto', 'important');
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) Collapse empty ad/placeholder boxes, relax oversized 100vh min-height spacers & stale desktop aspect heights
+                    var aspectWrappers = document.querySelectorAll('div[style*="height"]');
+                    for (var awi = 0; awi < aspectWrappers.length; awi++) {
+                        var awEl = aspectWrappers[awi];
+                        if (!awEl.style || !awEl.style.height || !/px$/i.test(awEl.style.height.trim())) continue;
+                        var awPadChild = awEl.querySelector('[style*="padding-bottom"]');
+                        if (awPadChild && (awEl.innerText || '').trim().length <= 120) {
+                            var awPadCs = window.getComputedStyle(awPadChild);
+                            if ((parseFloat(awPadCs.height) || 0) <= 2 && (parseFloat(awPadCs.paddingBottom) || 0) > 40) {
+                                awEl.style.setProperty('height', 'auto', 'important');
+                                awEl.style.setProperty('min-height', '0px', 'important');
+                                var awParent = awEl.parentElement;
+                                if (awParent && awParent.style && /px$/i.test((awParent.style.height || '').trim())) {
+                                    awParent.style.setProperty('height', 'auto', 'important');
+                                }
+                                if (awParent && awParent.parentElement && awParent.parentElement.style && /px$/i.test((awParent.parentElement.style.height || '').trim())) {
+                                    awParent.parentElement.style.setProperty('height', 'auto', 'important');
+                                }
+                            }
+                        }
+                    }
+
+                    var emptySlotEls = document.querySelectorAll('div, section, aside, ins');
+                    for (var esi = 0; esi < emptySlotEls.length; esi++) {
+                        var esEl = emptySlotEls[esi];
+                        if (esEl.style && esEl.style.display === 'none') continue;
+                        var esCs = window.getComputedStyle(esEl);
+                        if (esCs.display === 'none' || esCs.visibility === 'hidden') continue;
+                        var esR = esEl.getBoundingClientRect();
+                        if (esR.height < 80 || esR.width < 60) continue;
+                        if (esEl.dataset.xtchHasBgUrl === '1' || esEl.querySelector('[data-xtch-has-bg-url="1"]')) continue;
+                        var hasRealMedia = !!esEl.querySelector('canvas, video, table, hr, input');
+                        if (!hasRealMedia) {
+                            var esImgs = esEl.querySelectorAll('img');
+                            for (var eii = 0; eii < esImgs.length; eii++) {
+                                var eImg = esImgs[eii];
+                                var eImgR = eImg.getBoundingClientRect();
+                                if (eImgR.width >= 32 && eImgR.height >= 32 && eImg.complete && eImg.naturalWidth >= 32) {
+                                    hasRealMedia = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasRealMedia) {
+                            var esSvgs = esEl.querySelectorAll('svg');
+                            for (var esvi = 0; esvi < esSvgs.length; esvi++) {
+                                var esvR = esSvgs[esvi].getBoundingClientRect();
+                                if (esvR.width >= 40 && esvR.height >= 40) {
+                                    hasRealMedia = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hasRealMedia) continue;
+                        var esTxt = (esEl.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (esTxt.length === 0 || (esTxt.length <= 50 && /^(?:advertisement|skip advertisement|supported by|anzeige|werbung|sponsored|ad|promo|publicit[eé])(?:\s+(?:advertisement|skip advertisement|supported by|anzeige|werbung|sponsored))*$/i.test(esTxt))) {
+                            esEl.style.setProperty('display', 'none', 'important');
+                            esEl.style.setProperty('height', '0', 'important');
+                            esEl.style.setProperty('min-height', '0', 'important');
+                            esEl.style.setProperty('margin', '0', 'important');
+                            esEl.style.setProperty('padding', '0', 'important');
+                        }
+                    }
+
+                    var minHRelaxEls = document.querySelectorAll('header, section, div, main, article');
+                    for (var mri = 0; mri < minHRelaxEls.length; mri++) {
+                        var mrEl = minHRelaxEls[mri];
+                        var mrCs = window.getComputedStyle(mrEl);
+                        if (mrEl.dataset.xtchHasBgUrl === '1' || mrEl.querySelector('[data-xtch-has-bg-url="1"]')) continue;
+                        if ((parseFloat(mrCs.minHeight) || 0) >= pageH * 0.65) {
+                            mrEl.style.setProperty('min-height', '0px', 'important');
+                        }
+                        var mrTag = (mrEl.tagName || '').toLowerCase();
+                        if (mrTag !== 'main' && mrTag !== 'article' && mrEl.dataset.xtchAnnotatedGraphic !== '1') {
+                            var mrR = mrEl.getBoundingClientRect();
+                            if (mrR.height >= pageH * 0.85 && (parseFloat(mrCs.height) || 0) >= pageH * 0.85) {
+                                var maxChildBot = mrR.top;
+                                var mrKids = mrEl.children;
+                                for (var mki = 0; mki < mrKids.length; mki++) {
+                                    var mkCs = window.getComputedStyle(mrKids[mki]);
+                                    if (mkCs.display === 'none' || mkCs.visibility === 'hidden') continue;
+                                    var mkR = mrKids[mki].getBoundingClientRect();
+                                    if (mkR.height > 2 && mkR.bottom > maxChildBot) {
+                                        maxChildBot = mkR.bottom;
+                                    }
+                                }
+                                if (maxChildBot < mrR.top + mrR.height * 0.72) {
+                                    mrEl.style.setProperty('height', 'auto', 'important');
+                                    mrEl.style.setProperty('min-height', '0px', 'important');
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) Cap extreme vertical padding/margins on block elements (excluding intrinsic-ratio wrappers)
+
+                    var spaceCapEls = document.querySelectorAll('section, article, header, main, div, figure, blockquote, aside, h1, h2, h3, h4, h5, h6, p');
+                    for (var sci = 0; sci < spaceCapEls.length; sci++) {
+                        var scEl = spaceCapEls[sci];
+                        if (scEl.dataset.xtchHasBgUrl === '1') continue;
+                        var scCs = window.getComputedStyle(scEl);
+                        if (scCs.display === 'none' || scCs.visibility === 'hidden') continue;
+                        var scR = scEl.getBoundingClientRect();
+                        var padBotVal = parseFloat(scCs.paddingBottom) || 0;
+                        if (scR.width > 0 && padBotVal > scR.width * 0.45) continue;
+                        var hasAbsChild = false;
+                        for (var chIdx = 0; chIdx < scEl.children.length; chIdx++) {
+                            if (window.getComputedStyle(scEl.children[chIdx]).position === 'absolute') {
+                                hasAbsChild = true;
+                                break;
+                            }
+                        }
+                        if (hasAbsChild) continue;
+                        if ((parseFloat(scCs.paddingTop) || 0) > 48) {
+                            scEl.style.setProperty('padding-top', '36px', 'important');
+                        }
+                        if (padBotVal > 48) {
+                            scEl.style.setProperty('padding-bottom', '36px', 'important');
+                        }
+                        if ((parseFloat(scCs.marginTop) || 0) > 44) {
+                            scEl.style.setProperty('margin-top', '32px', 'important');
+                        }
+                        if ((parseFloat(scCs.marginBottom) || 0) > 44) {
+                            scEl.style.setProperty('margin-bottom', '32px', 'important');
+                        }
+                    }
                 } catch (err) {}
             })();
         """.trimIndent()
@@ -1863,6 +3356,84 @@ object WebPageXtchRenderer {
                     var vvScale = Number((window.visualViewport && window.visualViewport.scale) || 1);
                     if (document.body) { void document.body.offsetHeight; }
 
+                    // Unlock scroll-locked root/body (CMP/modal classes & inline locks) and inner full-viewport scroll wrappers
+                    try {
+                        var lockClsRe = /(?:^|\s)(sp-message-open|swg-disable-scroll|fides-no-scroll|no-?scroll|scroll-?lock[\w-]*|modal-open|overflow-hidden|is-locked)(?=\s|$)/gi;
+                        var rootNodes = [document.documentElement, document.body];
+                        for (var rni = 0; rni < rootNodes.length; rni++) {
+                            var rn = rootNodes[rni];
+                            if (!rn) continue;
+                            if (typeof rn.className === 'string' && lockClsRe.test(rn.className)) {
+                                rn.className = rn.className.replace(lockClsRe, ' ').replace(/\s+/g, ' ').trim();
+                            }
+                            rn.style.setProperty('position', 'static', 'important');
+                            rn.style.setProperty('top', 'auto', 'important');
+                            rn.style.setProperty('left', 'auto', 'important');
+                            rn.style.setProperty('overflow-x', 'clip', 'important');
+                            rn.style.setProperty('overflow-y', rni === 0 ? 'auto' : 'visible', 'important');
+                            rn.style.setProperty('height', 'auto', 'important');
+                            rn.style.setProperty('max-height', 'none', 'important');
+                        }
+                        var mainAnchor = document.querySelector('main, article, h1');
+                        var ancScroll = mainAnchor ? mainAnchor.parentElement : null;
+                        while (ancScroll && ancScroll !== document.body && ancScroll !== document.documentElement) {
+                            var asc = window.getComputedStyle(ancScroll);
+                            if ((asc.overflowY === 'auto' || asc.overflowY === 'scroll' || asc.overflowY === 'hidden') &&
+                                ancScroll.scrollHeight > ancScroll.clientHeight + 80 &&
+                                ancScroll.getBoundingClientRect().height <= pageH * 1.15) {
+                                ancScroll.style.setProperty('height', 'auto', 'important');
+                                ancScroll.style.setProperty('max-height', 'none', 'important');
+                                ancScroll.style.setProperty('overflow-y', 'visible', 'important');
+                            }
+                            ancScroll = ancScroll.parentElement;
+                        }
+                    } catch (eScrollUnlock) {}
+
+                    // Hide collapsed interactive dropdowns/menus/dialogs (e.g. aria-expanded="false" controlled popovers)
+                    try {
+                        var triggers = document.querySelectorAll('[aria-expanded="false"][aria-controls]');
+                        for (var tri = 0; tri < triggers.length; tri++) {
+                            var ctrlIds = (triggers[tri].getAttribute('aria-controls') || '').trim().split(/\s+/);
+                            for (var cii = 0; cii < ctrlIds.length; cii++) {
+                                if (!ctrlIds[cii]) continue;
+                                var targetMenu = document.getElementById(ctrlIds[cii]);
+                                if (targetMenu) {
+                                    var tmCs = window.getComputedStyle(targetMenu);
+                                    var tmRole = (targetMenu.getAttribute('role') || '').toLowerCase();
+                                    if (tmCs.position === 'absolute' || tmCs.position === 'fixed' ||
+                                        tmRole === 'menu' || tmRole === 'listbox' || tmRole === 'dialog') {
+                                        targetMenu.style.setProperty('display', 'none', 'important');
+                                    }
+                                }
+                            }
+                        }
+                        var hiddenOverlays = document.querySelectorAll('[role="menu"], [role="dialog"][aria-hidden="true"], [aria-hidden="true"]');
+                        for (var hoi = 0; hoi < hiddenOverlays.length; hoi++) {
+                            var hoEl = hiddenOverlays[hoi];
+                            if (hoEl.tagName === 'BODY' || hoEl.tagName === 'HTML') continue;
+                            var hoCs = window.getComputedStyle(hoEl);
+                            var hoRole = (hoEl.getAttribute('role') || '').toLowerCase();
+                            var hoOp = parseFloat(hoCs.opacity || '1');
+                            if (hoRole === 'menu' && (hoCs.position === 'absolute' || hoCs.position === 'fixed')) {
+                                hoEl.style.setProperty('display', 'none', 'important');
+                            } else if (hoEl.getAttribute('aria-hidden') === 'true' &&
+                                (hoCs.position === 'absolute' || hoCs.position === 'fixed') &&
+                                ((!isNaN(hoOp) && hoOp <= 0.05) || hoCs.visibility === 'hidden')) {
+                                hoEl.style.setProperty('display', 'none', 'important');
+                            }
+                        }
+                        var readableEls = document.querySelectorAll('p, li, dt, dd, blockquote, figcaption, h1, h2, h3, h4, h5, h6, span, a');
+                        for (var rbi = 0; rbi < readableEls.length; rbi++) {
+                            var rbEl = readableEls[rbi];
+                            if (isInsideAnnotatedGraphic(rbEl)) continue;
+                            var rbCs = window.getComputedStyle(rbEl);
+                            var rbOp = parseFloat(rbCs.opacity || '1');
+                            if (!isNaN(rbOp) && rbOp >= 0.35 && rbOp < 0.95) {
+                                rbEl.style.setProperty('opacity', '1', 'important');
+                            }
+                        }
+                    } catch (eOv) {}
+
                     var leadImg = '';
                     try {
                         var resolveAbs = function(rawUrl) {
@@ -1874,17 +3445,23 @@ object WebPageXtchRenderer {
                                 return '';
                             }
                         };
+                        var isVideoUrl = function(u) {
+                            return /\.(?:mp4|webm|m3u8|mov)(?:$|[?#])/i.test(u || '');
+                        };
                         var ogMeta = document.querySelector('meta[property="og:image:secure_url"], meta[property="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]');
                         if (ogMeta && ogMeta.content) {
-                            leadImg = resolveAbs(ogMeta.content);
+                            var candOg = resolveAbs(ogMeta.content);
+                            if (candOg && !isVideoUrl(candOg)) {
+                                leadImg = candOg;
+                            }
                         }
                         if (!leadImg) {
                             var bestArea = 0;
-                            var docImgs = document.querySelectorAll('article figure img, main figure img, article img, main img, figure img, img');
+                            var docImgs = document.querySelectorAll('article figure img, main figure img, header img, article img, main img, figure img, img');
                             for (var im = 0; im < docImgs.length; im++) {
                                 var ir = docImgs[im].getBoundingClientRect();
                                 var src = resolveAbs(docImgs[im].currentSrc || docImgs[im].getAttribute('src') || docImgs[im].src || '');
-                                if (src && ir.width >= 200 && ir.height >= 120) {
+                                if (src && !isVideoUrl(src) && ir.width >= 200 && ir.height >= 120) {
                                     var area = ir.width * ir.height;
                                     if (area > bestArea) {
                                         bestArea = area;
@@ -1892,6 +3469,15 @@ object WebPageXtchRenderer {
                                     }
                                 }
                             }
+                        }
+                        if (!leadImg) {
+                            var vidPoster = document.querySelector('article video[poster], main video[poster], figure video[poster], video[poster]');
+                            if (vidPoster) {
+                                leadImg = resolveAbs(vidPoster.getAttribute('poster') || '');
+                            }
+                        }
+                        if (!leadImg && window.__xtchHeroStillUrl) {
+                            leadImg = resolveAbs(window.__xtchHeroStillUrl);
                         }
                     } catch (eImg) {}
 
@@ -1972,6 +3558,10 @@ object WebPageXtchRenderer {
                         while (cur && cur !== document.documentElement) {
                             var ccs = (cur === el && elCs) ? elCs : window.getComputedStyle(cur);
                             if (ccs.display === 'none' || ccs.visibility === 'hidden' || ccs.contentVisibility === 'hidden') return null;
+                            if (ccs.clip === 'rect(0px, 0px, 0px, 0px)' ||
+                                (ccs.clipPath && (ccs.clipPath.indexOf('inset(50%') === 0 || ccs.clipPath.indexOf('inset(100%') === 0))) {
+                                return null;
+                            }
                             var op = parseFloat(ccs.opacity || '1');
                             if (!isNaN(op) && op <= 0.05) return null;
                             if (cur.hasAttribute && (cur.hasAttribute('inert') || cur.hasAttribute('hidden'))) {
@@ -1985,6 +3575,7 @@ object WebPageXtchRenderer {
                                 var clipX = (ovX === 'hidden' || ovX === 'clip' || ov === 'hidden' || ov === 'clip');
                                 if (clipY || clipX) {
                                     var ar = cur.getBoundingClientRect();
+                                    if (clipY && clipX && ar.width <= 2 && ar.height <= 2) return null;
                                     if (clipY) {
                                         if (ar.height < 2 || bottom <= ar.top + 1 || top >= ar.bottom - 1) return null;
                                         if (ar.top > top) top = ar.top;
@@ -2052,6 +3643,7 @@ object WebPageXtchRenderer {
                                 var clipX = (ovX === 'hidden' || ovX === 'clip' || ovX === 'scroll' || ovX === 'auto' || ov === 'hidden' || ov === 'clip' || ov === 'scroll' || ov === 'auto');
                                 if (clipY || clipX) {
                                     var ar = cur.getBoundingClientRect();
+                                    if (clipY && clipX && ar.width <= 2 && ar.height <= 2) return null;
                                     if (clipY) {
                                         if (ar.height < 2) return null;
                                         if (ar.top > top) top = ar.top;
@@ -2120,11 +3712,12 @@ object WebPageXtchRenderer {
                         collectTextFromRoot(document.body, 0);
                     }
 
-                    // 2) Collect media, tables, code/quotes & styled visual boxes ("Kästen") (kind = 1)
-                    var mediaSel = 'img, picture, svg, canvas, video, figure, pre, blockquote, table, tr, hr, aside, details, fieldset, form';
+                    // 2) Collect media, tables, code/quotes & styled visual boxes (kind = 1 hard media, kind = 2 soft containers)
+                    var mediaSel = 'img, picture, svg, canvas, video, figure, tr, hr';
                     var media = document.querySelectorAll(mediaSel);
                     for (var k = 0; k < media.length; k++) {
                         var mel = media[k];
+                        var mTag = (mel.tagName || '').toLowerCase();
                         var mcs = window.getComputedStyle(mel);
                         var mr = getVisibleClipRect(mel, mel.getBoundingClientRect(), mcs);
                         if (!mr) continue;
@@ -2134,21 +3727,34 @@ object WebPageXtchRenderer {
                         if (!isTopSiteChrome(mel) && mr.width >= 24 && mr.height >= 24 && mt >= 0 && mt < firstContentTop) {
                             firstContentTop = mt;
                         }
-                        var mLimitH = /^(img|picture|svg|canvas|video|figure)$/i.test(mel.tagName || '') ? maxMediaAtomicH : maxAtomicH;
-                        if ((mb - mt) <= mLimitH) {
-                            boxes.push([mt, mb, 1]);
+                        var mH = mb - mt;
+                        var mLimitH = /^(img|picture|svg|canvas|video|figure)$/i.test(mTag) ? maxMediaAtomicH : maxAtomicH;
+                        if (mH <= mLimitH) {
+                            var mediaKind = 1;
+                            if (mTag === 'figure' && (mel.querySelector('pre, blockquote, table, p + p, ul, ol') ||
+                                (mel.innerText || '').trim().length > 160 || mH > Math.floor(pageH * 0.78))) {
+                                mediaKind = 2;
+                            } else if (mTag === 'tr' && mH > Math.floor(pageH * 0.35)) {
+                                mediaKind = 2;
+                            }
+                            boxes.push([mt, mb, mediaKind]);
                             // If a standalone image sits inside a tight wrapper with caption/credit, keep both intact
-                            if (mel.tagName && mel.tagName.toLowerCase() === 'img' && mel.parentElement) {
+                            if (mTag === 'img' && mel.parentElement) {
                                 var wrap = mel.parentElement;
                                 var wTag = (wrap.tagName || '').toLowerCase();
                                 if (wTag !== 'body' && wTag !== 'html' && wTag !== 'main' && wTag !== 'article') {
                                     var wcs = window.getComputedStyle(wrap);
                                     var wr = getVisibleClipRect(wrap, wrap.getBoundingClientRect(), wcs);
-                                    if (wr && (wrap.innerText || '').trim().length <= 240) {
+                                    if (wr && (wrap.innerText || '').trim().length <= 240 && !wrap.querySelector('p + p, div + div')) {
                                         var wt = Math.max(0, Math.floor(wr.top + sy));
                                         var wb = Math.min(rawDocH, Math.ceil(wr.bottom + sy));
-                                        if (wb > wt && (wb - wt) <= maxMediaAtomicH) {
-                                            boxes.push([wt, wb, 1]);
+                                        var wH = wb - wt;
+                                        if (wb > wt) {
+                                            if (wH <= mH + 72 && wH <= Math.floor(pageH * 0.68)) {
+                                                boxes.push([wt, wb, 1]);
+                                            } else if (wH <= Math.floor(pageH * 0.78)) {
+                                                boxes.push([wt, wb, 2]);
+                                            }
                                         }
                                     }
                                 }
@@ -2156,7 +3762,26 @@ object WebPageXtchRenderer {
                         }
                     }
 
-                    // 2b) Keep CSS background-image photo containers intact across page breaks
+                    // 2a) Soft keepBlocks for structured containers (quotes, code blocks, tables, asides)
+                    var maxSoftBoxKeepH = Math.floor(pageH * 0.42);
+                    var maxMultiBlockH = Math.floor(pageH * 0.32);
+                    var softMedia = document.querySelectorAll('pre, blockquote, table, aside, details, fieldset, form');
+                    for (var skIdx = 0; skIdx < softMedia.length; skIdx++) {
+                        var smel = softMedia[skIdx];
+                        var smcs = window.getComputedStyle(smel);
+                        var smr = getVisibleClipRect(smel, smel.getBoundingClientRect(), smcs);
+                        if (!smr) continue;
+                        var smt = Math.max(0, Math.floor(smr.top + sy));
+                        var smb = Math.min(rawDocH, Math.ceil(smr.bottom + sy));
+                        var smH = smb - smt;
+                        if (smt >= rawDocH || smH <= 0 || smH > maxSoftBoxKeepH) continue;
+                        var smTag = (smel.tagName || '').toLowerCase();
+                        if (smTag === 'table' && smel.querySelectorAll('tr').length >= 2 && smH > Math.floor(pageH * 0.35)) continue;
+                        if (smel.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, figure, blockquote').length >= 2 && smH > maxMultiBlockH) continue;
+                        boxes.push([smt, smb, 2]);
+                    }
+
+                    // 2b) Keep CSS background-image photo containers and annotated graphics intact across page breaks
                     var bgPhotoEls = document.querySelectorAll('[data-xtch-has-bg-url="1"]');
                     for (var bpi = 0; bpi < bgPhotoEls.length; bpi++) {
                         var bpel = bgPhotoEls[bpi];
@@ -2165,22 +3790,43 @@ object WebPageXtchRenderer {
                         if (!bpr || bpr.width < 24 || bpr.height < 24) continue;
                         var bpt = Math.max(0, Math.floor(bpr.top + sy));
                         var bpb = Math.min(rawDocH, Math.ceil(bpr.bottom + sy));
-                        if (bpb > bpt && (bpb - bpt) <= maxMediaAtomicH) {
-                            boxes.push([bpt, bpb, 1]);
+                        var bpH = bpb - bpt;
+                        if (bpb > bpt) {
+                            if ((bpel.innerText || '').trim().length <= 80 && !bpel.querySelector('p, ul, ol') && bpH <= Math.floor(pageH * 0.75)) {
+                                boxes.push([bpt, bpb, 1]);
+                            } else if (bpH <= maxSoftBoxKeepH) {
+                                boxes.push([bpt, bpb, 2]);
+                            }
                         }
                     }
 
-                    // 3) Detect CSS-framed boxes, cards, callouts & shaded containers universally across websites
-                    var maxBoxKeepH = Math.floor(pageH * 0.65);
+                    var annGraphics = document.querySelectorAll('[data-xtch-annotated-graphic="1"]');
+                    for (var agi = 0; agi < annGraphics.length; agi++) {
+                        var agEl = annGraphics[agi];
+                        var agCs = window.getComputedStyle(agEl);
+                        var agR = getVisibleClipRect(agEl, agEl.getBoundingClientRect(), agCs);
+                        if (!agR || agR.width < 80 || agR.height < 60) continue;
+                        var agt = Math.max(0, Math.floor(agR.top + sy));
+                        var agb = Math.min(rawDocH, Math.ceil(agR.bottom + sy));
+                        if (agb > agt && (agb - agt) <= maxMediaAtomicH) {
+                            boxes.push([agt, agb, 1]);
+                        }
+                    }
+
+                    // 3) Detect CSS-framed boxes, cards, callouts & shaded containers universally across websites (soft keepBlocks)
+                    var maxBoxKeepH = maxSoftBoxKeepH;
                     var boxCandidates = document.querySelectorAll('div, section, article, ul, ol, dl, li, a, p');
                     for (var cIdx = 0; cIdx < boxCandidates.length; cIdx++) {
                         var cel = boxCandidates[cIdx];
                         var rawCr = cel.getBoundingClientRect();
                         if (rawCr.width < Math.min(120, pageW * 0.35) || rawCr.height < 28 || rawCr.height > maxBoxKeepH) continue;
+                        var cTag = (cel.tagName || '').toLowerCase();
+                        if (cTag === 'p' && rawCr.height > Math.floor(pageH * 0.28)) continue;
                         var ccs = window.getComputedStyle(cel);
                         if (ccs.display === 'inline') continue;
                         var cr = getVisibleClipRect(cel, rawCr, ccs);
                         if (!cr || cr.width < Math.min(120, pageW * 0.35) || cr.height < 28 || cr.height > maxBoxKeepH) continue;
+                        if (cel.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, figure, blockquote').length >= 2 && cr.height > maxMultiBlockH) continue;
 
                         var bg = parseRgba(ccs.backgroundColor);
                         var hasDistinctBg = bg && bg[3] >= 0.15 &&
@@ -2203,7 +3849,7 @@ object WebPageXtchRenderer {
                             var ct = Math.max(0, Math.floor(cr.top + sy));
                             var cb = Math.min(rawDocH, Math.ceil(cr.bottom + sy));
                             if (cb > ct) {
-                                boxes.push([ct, cb, 1]);
+                                boxes.push([ct, cb, 2]);
                             }
                         }
                     }
@@ -2265,7 +3911,7 @@ object WebPageXtchRenderer {
                         var ht = Math.max(0, Math.floor(hr.top + sy));
                         var hb = Math.min(rawDocH, Math.ceil(hr.bottom + sy));
                         if (hb > ht && (hb - ht) <= Math.floor(pageH * 0.40)) {
-                            boxes.push([ht, hb, 1]);
+                            boxes.push([ht, hb, 3]);
                             var cardParent = hel.closest('a, li, figure, figcaption');
                             if (!cardParent) {
                                 var hText = (hel.innerText || '').replace(/\s+/g, ' ').trim();
@@ -2277,8 +3923,8 @@ object WebPageXtchRenderer {
                                         var nt = Math.max(0, Math.floor(nr.top + sy));
                                         var nb = Math.min(rawDocH, Math.ceil(nr.bottom + sy));
                                         var leadEnd = Math.min(nb, nt + 44);
-                                        if (leadEnd > ht && (leadEnd - ht) <= Math.floor(pageH * 0.65)) {
-                                            boxes.push([ht, leadEnd, 1]);
+                                        if (leadEnd > ht && (leadEnd - ht) <= Math.floor(pageH * 0.35)) {
+                                            boxes.push([ht, leadEnd, 3]);
                                         }
                                     }
                                 }
@@ -2327,14 +3973,14 @@ object WebPageXtchRenderer {
                             var orphanTop = mergedLines[0][0];
                             var orphanBot = mergedLines[1][1];
                             if (orphanBot > orphanTop && (orphanBot - orphanTop) <= maxPairKeepH) {
-                                boxes.push([orphanTop, orphanBot, 1]);
+                                boxes.push([orphanTop, orphanBot, 4]);
                             }
                         }
                         if (mergedLines.length >= 3) {
                             var widowTop = mergedLines[mergedLines.length - 2][0];
                             var widowBot = mergedLines[mergedLines.length - 1][1];
                             if (widowBot > widowTop && (widowBot - widowTop) <= maxPairKeepH) {
-                                boxes.push([widowTop, widowBot, 1]);
+                                boxes.push([widowTop, widowBot, 4]);
                             }
                         }
                     }
@@ -2398,11 +4044,48 @@ object WebPageXtchRenderer {
                         document.body.appendChild(spacer);
                     }
 
+                    var rawAuthor = '';
+                    try {
+                        var authSelectors = [
+                            'meta[name="author"]',
+                            'meta[property="article:author"]',
+                            'meta[name="parsely-author"]',
+                            'meta[name="byl"]',
+                            'meta[name="twitter:creator"]'
+                        ];
+                        for (var asIdx = 0; asIdx < authSelectors.length && !rawAuthor; asIdx++) {
+                            var am = document.querySelector(authSelectors[asIdx]);
+                            if (am && am.content && am.content.trim()) {
+                                rawAuthor = am.content.trim();
+                            }
+                        }
+                        if (!rawAuthor) {
+                            var authEl = document.querySelector('[rel="author"], .author-name, [itemprop="author"] [itemprop="name"], [itemprop="author"]');
+                            if (authEl && authEl.textContent && authEl.textContent.trim().length <= 80) {
+                                rawAuthor = authEl.textContent.trim();
+                            }
+                        }
+                        if (!rawAuthor) {
+                            var ldAuthScripts = document.querySelectorAll('script[type="application/ld+json"]');
+                            for (var lai = 0; lai < ldAuthScripts.length && !rawAuthor; lai++) {
+                                var ldAuthText = ldAuthScripts[lai].textContent || '';
+                                var mAuth = ldAuthText.match(/"author"\s*:\s*(?:\[\s*)?\{\s*[^}]*"name"\s*:\s*"([^"]+)"/);
+                                if (mAuth && mAuth[1]) {
+                                    rawAuthor = mAuth[1].trim();
+                                }
+                            }
+                        }
+                        rawAuthor = rawAuthor.replace(/^(?:by|von)\s+/i, '').trim();
+                        if (/^https?:\/\//i.test(rawAuthor) || rawAuthor.length > 80) rawAuthor = '';
+                    } catch (eAuth) {}
+
                     var rawText = (document.body && document.body.innerText) ? document.body.innerText.replace(/\s+/g, ' ').trim() : '';
                     return JSON.stringify({
                         title: document.title || '',
+                        author: rawAuthor || '',
                         excerpt: rawText.slice(0, 300),
                         leadImage: leadImg || '',
+                        leadImageDataUrl: (window.__xtchHeroStillDataUrl && window.__xtchHeroStillDataUrl.length <= 350000) ? window.__xtchHeroStillDataUrl : '',
                         publishedDate: rawPubDate || '',
                         pageCssW: pageW,
                         pageCssH: pageH,
@@ -2426,10 +4109,23 @@ object WebPageXtchRenderer {
     internal data class PageLayoutPlan(
         val effectiveTotalH: Int,
         val initialStartY: Int,
+        val contentBottom: Int,
         val validBoxes: List<LayoutBox>,
         val atomicKeepBlocks: List<LayoutBox>,
+        val hardMediaBlocks: List<LayoutBox>,
+        val softKeepBlocks: List<LayoutBox>,
+        val headingKeepBlocks: List<LayoutBox>,
+        val widowOrphanBlocks: List<LayoutBox>,
         val mergedTextBoxes: List<LayoutBox>,
         val atomicBoxes: List<LayoutBox>
+    )
+
+    internal data class CutCandidate(
+        val y: Int,
+        val gapSize: Int,
+        val minorOverlap: Boolean,
+        val isForced: Boolean,
+        val cutPenalty: Double
     )
 
     internal fun preparePageLayoutPlan(
@@ -2458,6 +4154,10 @@ object WebPageXtchRenderer {
         }
 
         val atomicKeepBlocks = validBoxes.filter { it.isKeepBlock && (it.bottom - it.top) <= maxAtomicH }
+        val hardMediaBlocks = atomicKeepBlocks.filter { it.kind == BoxKind.HARD_MEDIA }
+        val softKeepBlocks = atomicKeepBlocks.filter { it.kind == BoxKind.SOFT_CONTAINER }
+        val headingKeepBlocks = atomicKeepBlocks.filter { it.kind == BoxKind.HEADING_KEEP }
+        val widowOrphanBlocks = atomicKeepBlocks.filter { it.kind == BoxKind.WIDOW_ORPHAN }
         val mergedTextBoxes = mergeSameLineTextBoxes(
             validBoxes.filter { !it.isKeepBlock && (it.bottom - it.top) <= maxAtomicH }
         )
@@ -2467,11 +4167,361 @@ object WebPageXtchRenderer {
         return PageLayoutPlan(
             effectiveTotalH = effectiveTotalH,
             initialStartY = initialStartY,
+            contentBottom = contentBottom,
             validBoxes = validBoxes,
             atomicKeepBlocks = atomicKeepBlocks,
+            hardMediaBlocks = hardMediaBlocks,
+            softKeepBlocks = softKeepBlocks,
+            headingKeepBlocks = headingKeepBlocks,
+            widowOrphanBlocks = widowOrphanBlocks,
             mergedTextBoxes = mergedTextBoxes,
             atomicBoxes = atomicBoxes
         )
+    }
+
+    internal fun buildCandidateCuts(
+        plan: PageLayoutPlan,
+        startY: Int,
+        pageHeight: Int
+    ): List<CutCandidate> {
+        val bottomSafetyMargin = 6
+        val cutPadding = 4
+        val maxPageSpan = (pageHeight - bottomSafetyMargin).coerceAtLeast(24)
+        val endY = plan.effectiveTotalH
+        if (endY <= startY) {
+            return listOf(CutCandidate(startY, 0, minorOverlap = false, isForced = false, cutPenalty = 0.0))
+        }
+
+        val nonContainerAtoms = (plan.mergedTextBoxes + plan.hardMediaBlocks)
+            .sortedWith(compareBy<LayoutBox> { it.top }.thenBy { it.bottom })
+
+        fun slicesHardMedia(y: Int): Boolean =
+            plan.hardMediaBlocks.any { it.top <= y - 1 && it.bottom >= y + 1 }
+
+        fun slicesTextDeeply(y: Int, allowMinorOverlap: Boolean): Boolean =
+            plan.mergedTextBoxes.any {
+                it.top <= y - 1 && it.bottom >= y + 1 &&
+                    (!allowMinorOverlap || minOf(y - it.top, it.bottom - y) > 3)
+            }
+
+        val rawMap = HashMap<Int, CutCandidate>()
+        fun offerCandidate(y: Int, gapSize: Int, minorOverlap: Boolean) {
+            if (y <= startY || y >= endY) return
+            if (slicesHardMedia(y) || slicesTextDeeply(y, minorOverlap)) return
+            val existing = rawMap[y]
+            if (existing == null ||
+                (existing.minorOverlap && !minorOverlap) ||
+                (existing.minorOverlap == minorOverlap && gapSize > existing.gapSize)
+            ) {
+                rawMap[y] = CutCandidate(
+                    y = y,
+                    gapSize = gapSize.coerceAtLeast(0),
+                    minorOverlap = minorOverlap,
+                    isForced = false,
+                    cutPenalty = 0.0
+                )
+            }
+        }
+
+        var prevStrictMax = startY
+        for (b in nonContainerAtoms) {
+            if (b.top > startY && b.top < endY) {
+                val insideHardMedia = plan.hardMediaBlocks.any { it.top < b.top && it.bottom > b.top }
+                val insideText = plan.mergedTextBoxes.any { it !== b && it.top < b.top - 6 && it.bottom > b.top + 6 }
+                if (!insideHardMedia && !insideText) {
+                    var prevStrict = prevStrictMax
+                    for (prev in nonContainerAtoms) {
+                        if (prev.top >= b.top) break
+                        if (prev.bottom <= b.top && prev.bottom > prevStrict) {
+                            prevStrict = prev.bottom
+                        }
+                    }
+                    var prevOverlap: Int? = null
+                    for (tb in plan.mergedTextBoxes) {
+                        if (tb.top >= b.top) break
+                        if (tb.bottom > b.top && tb.bottom <= b.top + 6) {
+                            if (prevOverlap == null || tb.bottom > prevOverlap) {
+                                prevOverlap = tb.bottom
+                            }
+                        }
+                    }
+                    if (prevOverlap != null) {
+                        val cutY = ((prevOverlap + b.top) / 2).coerceIn(startY, b.top)
+                        offerCandidate(cutY, gapSize = 0, minorOverlap = true)
+                    } else if (prevStrict < b.top) {
+                        val gapSize = b.top - prevStrict
+                        val gapMid = (prevStrict + b.top) / 2
+                        val cutY = maxOf(
+                            prevStrict,
+                            b.top - minOf(cutPadding, (b.top - gapMid).coerceAtLeast(1))
+                        )
+                        offerCandidate(cutY, gapSize = gapSize, minorOverlap = false)
+                    } else {
+                        offerCandidate(b.top, gapSize = 0, minorOverlap = false)
+                    }
+                }
+            }
+            if (b.bottom <= startY && b.bottom > prevStrictMax) {
+                prevStrictMax = b.bottom
+            }
+        }
+
+        for (hm in plan.hardMediaBlocks) {
+            if (hm.bottom in (startY + 1) until endY) {
+                val nextAtom = nonContainerAtoms.firstOrNull { it.top >= hm.bottom }
+                if (nextAtom != null && nextAtom.top > hm.bottom) {
+                    val gapSize = nextAtom.top - hm.bottom
+                    val cutY = minOf(hm.bottom + cutPadding, (hm.bottom + nextAtom.top) / 2)
+                    offerCandidate(cutY, gapSize = gapSize, minorOverlap = false)
+                } else if (nextAtom == null) {
+                    val cutY = minOf(endY, hm.bottom + cutPadding)
+                    offerCandidate(cutY, gapSize = (endY - hm.bottom).coerceAtLeast(0), minorOverlap = false)
+                } else {
+                    offerCandidate(hm.bottom, gapSize = 0, minorOverlap = false)
+                }
+            }
+        }
+
+        for (sc in plan.softKeepBlocks) {
+            if (sc.top in (startY + 1) until endY) {
+                val prevStrict = nonContainerAtoms
+                    .filter { it.bottom <= sc.top }
+                    .maxOfOrNull { it.bottom }
+                    ?.coerceAtLeast(startY) ?: startY
+                if (prevStrict < sc.top) {
+                    val gapSize = sc.top - prevStrict
+                    val gapMid = (prevStrict + sc.top) / 2
+                    val cutY = maxOf(
+                        prevStrict,
+                        sc.top - minOf(cutPadding, (sc.top - gapMid).coerceAtLeast(1))
+                    )
+                    offerCandidate(cutY, gapSize = gapSize, minorOverlap = false)
+                } else {
+                    offerCandidate(sc.top, gapSize = 0, minorOverlap = false)
+                }
+            }
+            if (sc.bottom in (startY + 1) until endY) {
+                val nextAtom = nonContainerAtoms.firstOrNull { it.top >= sc.bottom }
+                if (nextAtom != null && nextAtom.top > sc.bottom) {
+                    val gapSize = nextAtom.top - sc.bottom
+                    val cutY = minOf(sc.bottom + cutPadding, (sc.bottom + nextAtom.top) / 2)
+                    offerCandidate(cutY, gapSize = gapSize, minorOverlap = false)
+                } else {
+                    offerCandidate(sc.bottom, gapSize = 0, minorOverlap = false)
+                }
+            }
+        }
+
+        val sorted = rawMap.values.sortedBy { it.y }.toMutableList()
+        sorted.add(0, CutCandidate(startY, 0, minorOverlap = false, isForced = false, cutPenalty = 0.0))
+        sorted.add(CutCandidate(endY, 0, minorOverlap = false, isForced = false, cutPenalty = 0.0))
+
+        // Bridge any gap > maxPageSpan with forced splits so DP always has a valid path
+        val bridged = ArrayList<CutCandidate>(sorted.size + 8)
+        for (i in 0 until sorted.size - 1) {
+            val cur = sorted[i]
+            val nxt = sorted[i + 1]
+            bridged.add(cur)
+            var fy = cur.y + maxPageSpan
+            while (fy < nxt.y) {
+                bridged.add(CutCandidate(fy, 0, minorOverlap = false, isForced = true, cutPenalty = 0.0))
+                fy += maxPageSpan
+            }
+        }
+        bridged.add(sorted.last())
+
+        val softLowThresh = pageHeight * 0.25f
+        val softMedThresh = pageHeight * 0.42f
+        return bridged.mapIndexed { idx, c ->
+            if (idx == 0 || idx == bridged.lastIndex) {
+                c
+            } else {
+                val y = c.y
+                var penalty = 0.0
+                val straddlesHard = slicesHardMedia(y)
+                val straddlesText = slicesTextDeeply(y, c.minorOverlap)
+                val straddlesHeading = plan.headingKeepBlocks.any { it.top <= y - 1 && it.bottom >= y + 1 }
+                val straddlesWidowOrphan = plan.widowOrphanBlocks.any { it.top <= y - 1 && it.bottom >= y + 1 }
+                var maxSoftPenalty = 0.0
+                for (sc in plan.softKeepBlocks) {
+                    if (sc.top <= y - 1 && sc.bottom >= y + 1) {
+                        val sh = (sc.bottom - sc.top).toFloat()
+                        val sp = when {
+                            sh <= softLowThresh -> 75.0
+                            sh <= softMedThresh -> 45.0
+                            else -> 10.0
+                        }
+                        if (sp > maxSoftPenalty) maxSoftPenalty = sp
+                    }
+                }
+                if (straddlesHard) penalty += 10_000.0
+                if (straddlesText) penalty += 12_000.0
+                if (straddlesHeading) penalty += 180.0
+                if (straddlesWidowOrphan) penalty += 48.0
+                penalty += maxSoftPenalty
+                if (c.minorOverlap) penalty += 18.0
+                if (!straddlesHard && !straddlesText && !straddlesHeading && !straddlesWidowOrphan &&
+                    maxSoftPenalty == 0.0 && !c.minorOverlap && !c.isForced
+                ) {
+                    if (c.gapSize >= 20) penalty -= 1.5
+                    else if (c.gapSize >= 10) penalty -= 0.8
+                }
+                c.copy(cutPenalty = penalty)
+            }
+        }
+    }
+
+    internal fun computeOptimalPageCuts(
+        plan: PageLayoutPlan,
+        pageHeight: Int,
+        startY: Int = plan.initialStartY,
+        maxPages: Int = MAX_PAGES
+    ): List<Pair<Int, Int>> {
+        if (pageHeight <= 0 || plan.effectiveTotalH <= 0) {
+            return listOf(0 to pageHeight.coerceAtLeast(100))
+        }
+        val endY = plan.effectiveTotalH
+        if (startY >= endY) {
+            return listOf(startY to minOf(endY + pageHeight, startY + pageHeight))
+        }
+        if (endY - startY <= pageHeight || (plan.contentBottom > 0 && plan.contentBottom - startY <= pageHeight)) {
+            return listOf(startY to minOf(endY, startY + pageHeight))
+        }
+
+        val bottomSafetyMargin = 6
+        val maxPageSpan = (pageHeight - bottomSafetyMargin).coerceAtLeast(24)
+        val pageBaseCost = 100.0
+        val effectiveContentEnd = if (plan.contentBottom > startY) minOf(endY, plan.contentBottom) else endY
+
+        val cands = buildCandidateCuts(plan, startY, pageHeight)
+        val n = cands.size
+        if (n <= 1) {
+            return listOf(startY to minOf(endY, startY + pageHeight))
+        }
+
+        val dp = DoubleArray(n) { Double.POSITIVE_INFINITY }
+        val prev = IntArray(n) { -1 }
+        dp[0] = 0.0
+
+        var bestTerminalIdx = -1
+        var bestTerminalCost = Double.POSITIVE_INFINITY
+
+        for (i in 0 until n - 1) {
+            val baseCost = dp[i]
+            if (baseCost.isInfinite()) continue
+            val y = cands[i].y
+
+            if (i > 0) {
+                val remAfterY = endY - y
+                val canStopHere = y >= effectiveContentEnd ||
+                    (remAfterY < 24 && !plan.validBoxes.any { it.bottom > y + 2 && it.top < endY })
+                if (canStopHere && baseCost < bestTerminalCost) {
+                    bestTerminalCost = baseCost
+                    bestTerminalIdx = i
+                }
+            }
+
+            // Direct finish to the last page
+            val rem = endY - y
+            if (rem <= pageHeight) {
+                val hasVisibleTail = plan.validBoxes.any { it.bottom > y + 2 && it.top < endY }
+                val allowTail = (i == 0) || rem >= 24 || (hasVisibleTail && rem >= 6)
+                if (allowTail) {
+                    val span = minOf(endY, y + pageHeight) - y
+                    val fill = (span.toDouble() / maxPageSpan.toDouble()).coerceIn(0.0, 1.0)
+                    val lastPagePenalty = if (fill < 0.25) {
+                        val t = (0.25 - fill) / 0.25
+                        12.0 * t * t
+                    } else {
+                        0.0
+                    }
+                    val finishCost = baseCost + maxOf(1.0, pageBaseCost + lastPagePenalty)
+                    if (finishCost < dp[n - 1]) {
+                        dp[n - 1] = finishCost
+                        prev[n - 1] = i
+                    }
+                }
+            }
+
+            // Regular transitions to interior candidates within one page
+            var lastJ = i
+            while (lastJ + 1 < n - 1 && cands[lastJ + 1].y - y <= maxPageSpan) {
+                lastJ++
+            }
+            if (lastJ > i) {
+                val firstJ = i + 1
+                val count = lastJ - firstJ + 1
+                val minPreferredSpan = (maxPageSpan * 0.35).toInt()
+                val startScanJ = if (count > 60) {
+                    val filteredStart = (firstJ..lastJ).firstOrNull { cands[it].y - y >= minPreferredSpan } ?: firstJ
+                    maxOf(filteredStart, lastJ - 59)
+                } else {
+                    firstJ
+                }
+                for (j in startScanJ..lastJ) {
+                    val span = cands[j].y - y
+                    if (span < 4 && j < lastJ) continue
+                    val fill = (span.toDouble() / maxPageSpan.toDouble()).coerceIn(0.0, 1.0)
+                    val deficit = (0.94 - fill).coerceAtLeast(0.0)
+                    val underfillCost = 260.0 * deficit * deficit + 2400.0 * deficit * deficit * deficit
+                    val edgeCost = maxOf(1.0, pageBaseCost + underfillCost + cands[j].cutPenalty)
+                    val newCost = baseCost + edgeCost
+                    if (newCost < dp[j]) {
+                        dp[j] = newCost
+                        prev[j] = i
+                    }
+                }
+            }
+        }
+
+        val endNode = if (bestTerminalIdx != -1 && bestTerminalCost <= dp[n - 1]) {
+            bestTerminalIdx
+        } else {
+            n - 1
+        }
+
+        if (dp[endNode].isInfinite()) {
+            // Defensive fallback if no DP path reached endNode
+            val fallbackPages = mutableListOf<Pair<Int, Int>>()
+            var fy = startY
+            while (fy < endY && fallbackPages.size < maxPages) {
+                if (endY - fy <= pageHeight) {
+                    fallbackPages.add(fy to minOf(endY, fy + pageHeight))
+                    break
+                }
+                val nextY = computeNextPageCut(
+                    y = fy,
+                    pageHeight = pageHeight,
+                    atomicKeepBlocks = plan.atomicKeepBlocks,
+                    mergedTextBoxes = plan.mergedTextBoxes,
+                    atomicBoxes = plan.atomicBoxes
+                )
+                fallbackPages.add(fy to nextY)
+                fy = nextY
+            }
+            return fallbackPages.ifEmpty { listOf(startY to minOf(endY, startY + pageHeight)) }
+        }
+
+        val indices = ArrayList<Int>()
+        var cur = endNode
+        while (cur != -1) {
+            indices.add(cur)
+            cur = prev[cur]
+        }
+        indices.reverse()
+
+        val pages = ArrayList<Pair<Int, Int>>(indices.size)
+        for (idx in 0 until indices.size - 1) {
+            if (pages.size >= maxPages) break
+            val a = cands[indices[idx]].y
+            val b = cands[indices[idx + 1]].y
+            if (idx == indices.size - 2) {
+                pages.add(a to minOf(endY, a + pageHeight, maxOf(b, a + 1)))
+            } else {
+                pages.add(a to b)
+            }
+        }
+        return pages.ifEmpty { listOf(startY to minOf(endY, startY + pageHeight)) }
     }
 
     internal fun computeNextPageCut(
@@ -2484,6 +4534,7 @@ object WebPageXtchRenderer {
         val bottomSafetyMargin = 6
         val cutPadding = 4
         val minKeepAdvance = (pageHeight * 0.05f).toInt().coerceAtLeast(20)
+        val minSoftKeepAdvance = (pageHeight * 0.55f).toInt().coerceAtLeast(minKeepAdvance)
 
         val idealEnd = y + pageHeight - bottomSafetyMargin
         var safeCut = idealEnd
@@ -2503,9 +4554,12 @@ object WebPageXtchRenderer {
                             prevTouchBottom,
                             box.top - minOf(cutPadding, (box.top - gapMid).coerceAtLeast(1))
                         ).coerceAtMost(box.top)
-                        if ((candidate >= y + minKeepAdvance || (candidate > y + 4 && box.bottom - box.top <= pageHeight - bottomSafetyMargin - 4)) &&
-                            candidate < safeCut
-                        ) {
+                        val meetsAdvance = if (box.isSoftKeepBlock) {
+                            candidate >= y + minSoftKeepAdvance
+                        } else {
+                            candidate >= y + minKeepAdvance || (candidate > y + 4 && box.bottom - box.top <= pageHeight - bottomSafetyMargin - 4)
+                        }
+                        if (meetsAdvance && candidate < safeCut) {
                             safeCut = candidate
                             moved = true
                             movedAny = true
@@ -2581,34 +4635,12 @@ object WebPageXtchRenderer {
             firstContentTop = firstContentTop,
             rawBoxes = rawBoxes
         )
-        var y = plan.initialStartY
-        val pages = mutableListOf<Pair<Int, Int>>()
-
-        while (y < plan.effectiveTotalH && pages.size < maxPages) {
-            val remaining = plan.effectiveTotalH - y
-            if (remaining <= pageHeight) {
-                val hasVisibleTail = plan.validBoxes.any { it.bottom > y + 2 && it.top < plan.effectiveTotalH }
-                if (remaining >= 24 || pages.isEmpty() || (hasVisibleTail && remaining >= 6)) {
-                    pages.add(y to minOf(plan.effectiveTotalH, y + pageHeight))
-                }
-                break
-            }
-
-            val nextY = computeNextPageCut(
-                y = y,
-                pageHeight = pageHeight,
-                atomicKeepBlocks = plan.atomicKeepBlocks,
-                mergedTextBoxes = plan.mergedTextBoxes,
-                atomicBoxes = plan.atomicBoxes
-            )
-            pages.add(y to nextY)
-            y = nextY
-        }
-
-        if (pages.isEmpty()) {
-            pages.add(0 to minOf(totalHeight, pageHeight))
-        }
-        return pages
+        return computeOptimalPageCuts(
+            plan = plan,
+            pageHeight = pageHeight,
+            startY = plan.initialStartY,
+            maxPages = maxPages
+        )
     }
 
     /**
@@ -3091,16 +5123,91 @@ object WebPageXtchRenderer {
         return out
     }
 
-    private fun stampPageNumbersOnXthStreamFile(
+    internal fun computeProgressBarWidthPx(trackWidthPx: Int, pageIndex: Int, totalPages: Int): Int {
+        if (trackWidthPx <= 0 || totalPages <= 0) return 0
+        if (totalPages == 1) return trackWidthPx
+        val clampedIndex = pageIndex.coerceIn(0, totalPages - 1)
+        val fraction = (clampedIndex + 1).toFloat() / totalPages.toFloat()
+        return (trackWidthPx * fraction).roundToInt().coerceIn(2, trackWidthPx)
+    }
+
+    internal fun drawFooterStrip(
+        canvas: Canvas,
+        pageIndex: Int,
+        totalPages: Int,
+        width: Int,
+        height: Int,
+        bgColor: Int,
+        style: XtchFooterStyle
+    ) {
+        canvas.drawColor(bgColor)
+        if (style == XtchFooterStyle.OFF || width <= 0 || height <= 0 || totalPages <= 0) return
+
+        val isDarkBg = (bgColor == Color.BLACK)
+        val fgColor = if (isDarkBg) Color.WHITE else Color.BLACK
+        val trackColor = if (isDarkBg) Color.rgb(95, 95, 95) else Color.rgb(185, 185, 185)
+        val padX = (width * 0.045f).roundToInt().coerceIn(16, 36)
+        val barH = (height * 0.24f).roundToInt().coerceIn(4, 6)
+        val barTop = ((height - barH) / 2f).roundToInt()
+        val barBottom = (barTop + barH).coerceAtMost(height)
+
+        val barPaint = Paint().apply {
+            isAntiAlias = false
+            this.style = Paint.Style.FILL
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = fgColor
+            typeface = FOOTER_BOLD_TYPEFACE
+            textSize = (height * 0.56f).coerceIn(15f, 22f)
+        }
+        val label = "${pageIndex + 1} / $totalPages"
+
+        when (style) {
+            XtchFooterStyle.OFF -> return
+            XtchFooterStyle.PROGRESS_BAR -> {
+                val trackRight = (width - padX).coerceAtLeast(padX + 8)
+                val trackWidth = trackRight - padX
+                val fillW = computeProgressBarWidthPx(trackWidth, pageIndex, totalPages)
+                barPaint.color = trackColor
+                canvas.drawRect(padX.toFloat(), barTop.toFloat(), trackRight.toFloat(), barBottom.toFloat(), barPaint)
+                barPaint.color = fgColor
+                canvas.drawRect(padX.toFloat(), barTop.toFloat(), (padX + fillW).toFloat(), barBottom.toFloat(), barPaint)
+            }
+            XtchFooterStyle.PAGE_NUMBERS -> {
+                textPaint.textAlign = Paint.Align.CENTER
+                val fm = textPaint.fontMetrics
+                val baselineY = height / 2f - (fm.ascent + fm.descent) / 2f
+                canvas.drawText(label, width / 2f, baselineY, textPaint)
+            }
+            XtchFooterStyle.BOTH -> {
+                textPaint.textAlign = Paint.Align.RIGHT
+                val fm = textPaint.fontMetrics
+                val baselineY = height / 2f - (fm.ascent + fm.descent) / 2f
+                val textW = textPaint.measureText(label).roundToInt()
+                val textRight = width - padX
+                val trackRight = (textRight - textW - 12).coerceAtLeast(padX + 16)
+                val trackWidth = trackRight - padX
+                val fillW = computeProgressBarWidthPx(trackWidth, pageIndex, totalPages)
+                barPaint.color = trackColor
+                canvas.drawRect(padX.toFloat(), barTop.toFloat(), trackRight.toFloat(), barBottom.toFloat(), barPaint)
+                barPaint.color = fgColor
+                canvas.drawRect(padX.toFloat(), barTop.toFloat(), (padX + fillW).toFloat(), barBottom.toFloat(), barPaint)
+                canvas.drawText(label, textRight.toFloat(), baselineY, textPaint)
+            }
+        }
+    }
+
+    private fun stampFooterOnXthStreamFile(
         pageStreamFile: File,
         pageOffsets: List<Long>,
         pageSizes: List<Int>,
         pageFooterBgColors: List<Int>,
         targetW: Int,
         targetH: Int,
-        bottomMarginTargetPx: Int
+        bottomMarginTargetPx: Int,
+        footerStyle: XtchFooterStyle
     ) {
-        if (pageSizes.size <= 1 || bottomMarginTargetPx < 16 || targetW <= 0 || targetH <= bottomMarginTargetPx) return
+        if (footerStyle == XtchFooterStyle.OFF || pageSizes.size <= 1 || bottomMarginTargetPx < 16 || targetW <= 0 || targetH <= bottomMarginTargetPx) return
         val footerStripH = (bottomMarginTargetPx - 2).coerceIn(14, targetH)
         val stripTopY = targetH - footerStripH
         val totalPages = pageSizes.size
@@ -3108,31 +5215,34 @@ object WebPageXtchRenderer {
         val stripPixels = IntArray(targetW * footerStripH)
         try {
             val canvas = Canvas(footerBitmap)
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textAlign = Paint.Align.CENTER
-                textSize = (footerStripH * 0.52f).coerceIn(11f, 15f)
-                isFakeBoldText = false
-            }
-            val fm = textPaint.fontMetrics
-            val baselineY = footerStripH / 2f - (fm.ascent + fm.descent) / 2f
+            val maxPageSize = pageSizes.maxOrNull() ?: return
+            if (maxPageSize <= 0) return
+            val blob = ByteArray(maxPageSize)
+            val stripScratch = XtcBuilder.XthScratchBuffers(targetW * footerStripH)
             RandomAccessFile(pageStreamFile, "rw").use { raf ->
                 for (i in pageSizes.indices) {
                     val pageSize = pageSizes[i]
                     val pageOffset = pageOffsets[i]
-                    val blob = ByteArray(pageSize)
                     raf.seek(pageOffset)
-                    raf.readFully(blob)
+                    raf.readFully(blob, 0, pageSize)
 
                     val bgColor = pageFooterBgColors.getOrElse(i) { Color.WHITE }
-                    canvas.drawColor(bgColor)
-                    textPaint.color = when (bgColor) {
-                        Color.BLACK -> Color.WHITE
-                        Color.WHITE -> Color.rgb(85, 85, 85)
-                        else -> Color.BLACK
-                    }
-                    canvas.drawText("${i + 1} / $totalPages", targetW / 2f, baselineY, textPaint)
+                    drawFooterStrip(
+                        canvas = canvas,
+                        pageIndex = i,
+                        totalPages = totalPages,
+                        width = targetW,
+                        height = footerStripH,
+                        bgColor = bgColor,
+                        style = footerStyle
+                    )
                     footerBitmap.getPixels(stripPixels, 0, targetW, 0, 0, targetW, footerStripH)
-                    val stripLevels = XtcBuilder.pixelsToLevels(stripPixels, targetW, footerStripH)
+                    val stripLevels = XtcBuilder.pixelsToLevels(
+                        pixels = stripPixels,
+                        width = targetW,
+                        height = footerStripH,
+                        scratch = stripScratch
+                    )
                     XtcBuilder.overlayStripLevelsOnXthPage(
                         xthBlob = blob,
                         width = targetW,
@@ -3142,7 +5252,7 @@ object WebPageXtchRenderer {
                         stripLevels = stripLevels
                     )
                     raf.seek(pageOffset)
-                    raf.write(blob)
+                    raf.write(blob, 0, pageSize)
                 }
             }
         } finally {

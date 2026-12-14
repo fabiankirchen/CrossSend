@@ -10,6 +10,11 @@ import com.crosssend.app.data.model.DocumentType
 import com.crosssend.app.data.model.SyncStatus
 import kotlinx.coroutines.flow.Flow
 
+data class SavedUrlAndTitle(
+    val sourceUrl: String?,
+    val title: String
+)
+
 @Dao
 interface DocumentDao {
 
@@ -19,7 +24,7 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE type = :type AND syncStatus NOT IN ('PENDING_DELETE', 'ARCHIVED') ORDER BY createdAt DESC")
     fun getDocumentsByType(type: DocumentType): Flow<List<DocumentEntity>>
 
-    @Query("SELECT * FROM documents WHERE syncStatus = 'ARCHIVED' ORDER BY COALESCE(archivedAt, createdAt) DESC")
+    @Query("SELECT * FROM documents WHERE syncStatus = 'ARCHIVED' ORDER BY archivedAt DESC, createdAt DESC")
     fun getArchivedDocuments(): Flow<List<DocumentEntity>>
 
     @Query("SELECT COUNT(*) FROM documents WHERE syncStatus = 'ARCHIVED'")
@@ -28,7 +33,7 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE type = :type AND syncStatus = 'SYNCED'")
     suspend fun getSyncedDocumentsByType(type: DocumentType): List<DocumentEntity>
 
-    @Query("SELECT * FROM documents WHERE syncStatus IN ('PENDING_UPLOAD', 'FAILED') ORDER BY createdAt ASC")
+    @Query("SELECT * FROM documents WHERE syncStatus IN ('PENDING_UPLOAD', 'FAILED') AND localPath != '' ORDER BY createdAt ASC")
     suspend fun getPendingUploads(): List<DocumentEntity>
 
     @Query("SELECT * FROM documents WHERE syncStatus = 'PENDING_DELETE'")
@@ -88,10 +93,10 @@ interface DocumentDao {
     @Query("UPDATE documents SET syncStatus = 'ARCHIVED', archivedAt = :archivedAt, excerpt = COALESCE(:excerpt, excerpt), fileSizeBytes = 0 WHERE id = :id")
     suspend fun markArchived(id: Long, archivedAt: Long = System.currentTimeMillis(), excerpt: String? = null)
 
-    @Query("SELECT fileName FROM documents WHERE syncStatus = 'ARCHIVED' AND COALESCE(archivedAt, createdAt) < :cutoffTimestamp")
+    @Query("SELECT fileName FROM documents WHERE syncStatus = 'ARCHIVED' AND archivedAt < :cutoffTimestamp")
     suspend fun getArchivedFileNamesOlderThan(cutoffTimestamp: Long): List<String>
 
-    @Query("DELETE FROM documents WHERE syncStatus = 'ARCHIVED' AND COALESCE(archivedAt, createdAt) < :cutoffTimestamp")
+    @Query("DELETE FROM documents WHERE syncStatus = 'ARCHIVED' AND archivedAt < :cutoffTimestamp")
     suspend fun deleteArchivedOlderThan(cutoffTimestamp: Long)
 
     @Query("UPDATE documents SET syncStatus = 'SYNCED', syncError = null WHERE id = :id")
@@ -105,6 +110,44 @@ interface DocumentDao {
 
     @Query("UPDATE documents SET pendingDeleteRemotePath = NULL WHERE id = :id")
     suspend fun clearPendingDeleteRemotePath(id: Long)
+
+    @Query("SELECT * FROM documents WHERE syncStatus = 'PROCESSING'")
+    suspend fun getProcessingDocuments(): List<DocumentEntity>
+
+    @Query("UPDATE documents SET syncStatus = 'FAILED', syncError = :error WHERE syncStatus = 'PROCESSING'")
+    suspend fun failStaleProcessingDocuments(error: String)
+
+    @Query("SELECT sourceUrl, title FROM documents WHERE syncStatus NOT IN ('PENDING_DELETE', 'FAILED', 'ARCHIVED')")
+    fun getSavedUrlAndTitlePairsFlow(): Flow<List<SavedUrlAndTitle>>
+
+    @Query("UPDATE documents SET syncStatus = 'SYNCED', syncError = NULL, remotePath = :remotePath, pendingDeleteRemotePath = NULL WHERE id = :id AND syncStatus = 'PENDING_UPLOAD'")
+    suspend fun markSyncedIfPendingUpload(id: Long, remotePath: String): Int
+
+    @Query("UPDATE documents SET excerpt = :excerpt WHERE id = :id AND (excerpt IS NULL OR excerpt = '')")
+    suspend fun updateExcerptIfBlank(id: Long, excerpt: String)
+
+    @Query("SELECT * FROM documents WHERE id IN (:ids)")
+    suspend fun getByIdsRaw(ids: List<Long>): List<DocumentEntity>
+
+    suspend fun getByIds(ids: List<Long>): List<DocumentEntity> {
+        if (ids.isEmpty()) return emptyList()
+        return if (ids.size <= 500) getByIdsRaw(ids) else ids.chunked(500).flatMap { getByIdsRaw(it) }
+    }
+
+    @Query("DELETE FROM documents WHERE id IN (:ids)")
+    suspend fun deleteByIdsRaw(ids: List<Long>)
+
+    suspend fun deleteByIds(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        if (ids.size <= 500) {
+            deleteByIdsRaw(ids)
+        } else {
+            ids.chunked(500).forEach { deleteByIdsRaw(it) }
+        }
+    }
+
+    @Query("DELETE FROM documents WHERE syncStatus = 'ARCHIVED'")
+    suspend fun deleteAllArchived()
 
     @Query("DELETE FROM documents WHERE id = :id")
     suspend fun deleteById(id: Long)

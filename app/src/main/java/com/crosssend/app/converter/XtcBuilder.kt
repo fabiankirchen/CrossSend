@@ -69,6 +69,7 @@ object XtcBuilder {
 
     /**
      * Streams XTH page blobs directly from [pageBlobFile] into [outputFile] using [pageSizes],
+     * optionally prepending [leadingPageBlob] as page 0 without copying [pageBlobFile],
      * keeping peak heap usage bounded to a 32 KB copy buffer regardless of page count.
      */
     fun buildXtchFromPageFile(
@@ -81,12 +82,22 @@ object XtcBuilder {
         height: Int,
         publisher: String = "CrossSend",
         language: String = Locale.getDefault().toLanguageTag().ifBlank { "en-US" },
-        createTimeSec: Long = System.currentTimeMillis() / 1000L
+        createTimeSec: Long = System.currentTimeMillis() / 1000L,
+        leadingPageBlob: ByteArray? = null
     ): Boolean {
-        if (pageSizes.isEmpty() || !pageBlobFile.exists() || width <= 0 || height <= 0) return false
-        val pageCount = pageSizes.size.coerceAtMost(0xFFFF)
-        val expectedDataBytes = pageSizes.take(pageCount).sumOf { it.toLong() }
-        if (expectedDataBytes <= 0L || pageBlobFile.length() < expectedDataBytes) return false
+        val leadingBlob = leadingPageBlob?.takeIf { it.isNotEmpty() }
+        val hasLeadingPage = leadingBlob != null
+        if ((!hasLeadingPage && pageSizes.isEmpty()) || width !in 1..0xFFFF || height !in 1..0xFFFF) return false
+        val maxFilePages = 0xFFFF - if (hasLeadingPage) 1 else 0
+        val filePageCount = pageSizes.size.coerceAtMost(maxFilePages)
+        if (pageSizes.take(filePageCount).any { it <= 0 }) return false
+        val totalPageCount = filePageCount + if (hasLeadingPage) 1 else 0
+        val expectedDataBytes = pageSizes.take(filePageCount).sumOf { it.toLong() }
+        if (expectedDataBytes < 0L) return false
+        if (expectedDataBytes > 0L && (!pageBlobFile.exists() || pageBlobFile.length() < expectedDataBytes)) {
+            return false
+        }
+        if (expectedDataBytes == 0L && !hasLeadingPage) return false
 
         outputFile.parentFile?.mkdirs()
         return FileOutputStream(outputFile).use { fos ->
@@ -97,13 +108,22 @@ object XtcBuilder {
                     author = author,
                     publisher = publisher,
                     language = language,
-                    pageCount = pageCount,
+                    pageCount = totalPageCount,
                     createTimeSec = createTimeSec
                 )
 
                 var runningOffset = dataOffset
                 val indexEntryBuf = ByteBuffer.allocate(PAGE_INDEX_ENTRY_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until pageCount) {
+                if (leadingBlob != null) {
+                    indexEntryBuf.clear()
+                    indexEntryBuf.putLong(runningOffset)
+                    indexEntryBuf.putInt(leadingBlob.size)
+                    indexEntryBuf.putShort(width.toShort())
+                    indexEntryBuf.putShort(height.toShort())
+                    bos.write(indexEntryBuf.array())
+                    runningOffset += leadingBlob.size.toLong()
+                }
+                for (i in 0 until filePageCount) {
                     val sz = pageSizes[i]
                     indexEntryBuf.clear()
                     indexEntryBuf.putLong(runningOffset)
@@ -114,15 +134,20 @@ object XtcBuilder {
                     runningOffset += sz.toLong()
                 }
 
-                pageBlobFile.inputStream().use { input ->
-                    val buffer = ByteArray(32 * 1024)
-                    var remaining = expectedDataBytes
-                    while (remaining > 0L) {
-                        val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                        val read = input.read(buffer, 0, toRead)
-                        if (read <= 0) return false
-                        bos.write(buffer, 0, read)
-                        remaining -= read.toLong()
+                if (leadingBlob != null) {
+                    bos.write(leadingBlob)
+                }
+                if (expectedDataBytes > 0L) {
+                    pageBlobFile.inputStream().use { input ->
+                        val buffer = ByteArray(32 * 1024)
+                        var remaining = expectedDataBytes
+                        while (remaining > 0L) {
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val read = input.read(buffer, 0, toRead)
+                            if (read <= 0) return false
+                            bos.write(buffer, 0, read)
+                            remaining -= read.toLong()
+                        }
                     }
                 }
                 bos.flush()
@@ -159,7 +184,8 @@ object XtcBuilder {
             putLong(indexOffset)
             putLong(dataOffset)
             putLong(0L)     // thumbOffset
-            putLong(0L)     // chapterOffset
+            putInt(0)       // chapterOffset (uint32_t in CrossPoint XtcTypes.h)
+            putInt(0)       // padding (uint32_t)
         }.array()
         output.write(header)
 
@@ -227,17 +253,19 @@ object XtcBuilder {
      * Reusable per-document scratch buffers for [bitmapToXthPage] to avoid allocating
      * multiple multi-megabyte pixel and luminance arrays on every rendered page.
      */
-    class XthScratchBuffers(initialPixelCount: Int = 0) {
+    class XthScratchBuffers(initialPixelCount: Int = 0, initialWidth: Int = 0) {
         internal var pixels = IntArray(initialPixelCount)
         internal var luma = FloatArray(initialPixelCount)
-        internal var work = FloatArray(initialPixelCount)
+        // 3-row rolling error buffer (~6 KB) instead of full-frame FloatArray (1.5-3.3 MB)
+        internal var work = FloatArray(if (initialWidth > 0) 3 * initialWidth else 0)
         internal var photoMask = BooleanArray(initialPixelCount)
         internal var levels = ByteArray(initialPixelCount)
 
-        internal fun ensureCapacity(pixelCount: Int) {
+        internal fun ensureCapacity(pixelCount: Int, width: Int = 0) {
             if (pixels.size < pixelCount) pixels = IntArray(pixelCount)
             if (luma.size < pixelCount) luma = FloatArray(pixelCount)
-            if (work.size < pixelCount) work = FloatArray(pixelCount)
+            val neededWork = if (width > 0) 3 * width else 0
+            if (neededWork > 0 && work.size < neededWork) work = FloatArray(neededWork)
             if (photoMask.size < pixelCount) photoMask = BooleanArray(pixelCount)
             if (levels.size != pixelCount) levels = ByteArray(pixelCount)
         }
@@ -256,7 +284,7 @@ object XtcBuilder {
         val w = bitmap.width
         val h = bitmap.height
         val pixelCount = w * h
-        scratch?.ensureCapacity(pixelCount)
+        scratch?.ensureCapacity(pixelCount, w)
         val pixels = scratch?.pixels ?: IntArray(pixelCount)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         val photoMask = if (photoRects.isNotEmpty()) {
@@ -314,7 +342,7 @@ object XtcBuilder {
         require(pixels.size >= pixelCount) {
             "Expected at least $pixelCount pixels, got ${pixels.size}"
         }
-        scratch?.ensureCapacity(pixelCount)
+        scratch?.ensureCapacity(pixelCount, width)
         val luma = scratch?.luma ?: FloatArray(pixelCount)
         for (i in 0 until pixelCount) {
             val c = pixels[i]
@@ -369,28 +397,34 @@ object XtcBuilder {
         scratchOut: ByteArray? = null
     ): ByteArray {
         val pixelCount = width * height
-        val work = if (scratchWork != null && scratchWork.size >= pixelCount) {
-            System.arraycopy(luminance, 0, scratchWork, 0, pixelCount)
-            scratchWork
-        } else {
-            luminance.copyOf(pixelCount)
-        }
         val out = if (scratchOut != null && scratchOut.size == pixelCount) {
             scratchOut
         } else {
             ByteArray(pixelCount)
         }
+        // 3-row rolling error buffer avoids copying the entire luminance frame (~3.3 MB saved per page on Metalio 4 Plus).
+        val errRows = if (scratchWork != null && scratchWork.size >= 3 * width) {
+            java.util.Arrays.fill(scratchWork, 0, 3 * width, 0f)
+            scratchWork
+        } else {
+            FloatArray(3 * width)
+        }
+        var r0 = 0
+        var r1 = width
+        var r2 = 2 * width
 
         for (y in 0 until height) {
             val rowOffset = y * width
             for (x in 0 until width) {
                 val idx = rowOffset + x
-                val oldVal = work[idx].coerceIn(0f, 255f)
-                val (newVal, level) = when {
-                    oldVal >= 212.5f -> 255f to LEVEL_WHITE
-                    oldVal >= 127.5f -> 170f to LEVEL_LIGHT_GRAY
-                    oldVal >= 42.5f -> 85f to LEVEL_DARK_GRAY
-                    else -> 0f to LEVEL_BLACK
+                val oldVal = (luminance[idx] + errRows[r0 + x]).coerceIn(0f, 255f)
+                val newVal: Float
+                val level: Byte
+                when {
+                    oldVal >= 212.5f -> { newVal = 255f; level = LEVEL_WHITE }
+                    oldVal >= 127.5f -> { newVal = 170f; level = LEVEL_LIGHT_GRAY }
+                    oldVal >= 42.5f -> { newVal = 85f; level = LEVEL_DARK_GRAY }
+                    else -> { newVal = 0f; level = LEVEL_BLACK }
                 }
                 out[idx] = level
 
@@ -407,18 +441,22 @@ object XtcBuilder {
                 val err = (oldVal - newVal) / 8f
                 if (err == 0f) continue
 
-                if (x + 1 < width) work[idx + 1] += err
-                if (x + 2 < width) work[idx + 2] += err
+                if (x + 1 < width) errRows[r0 + x + 1] += err
+                if (x + 2 < width) errRows[r0 + x + 2] += err
                 if (y + 1 < height) {
-                    val nextRow = idx + width
-                    if (x - 1 >= 0) work[nextRow - 1] += err
-                    work[nextRow] += err
-                    if (x + 1 < width) work[nextRow + 1] += err
+                    if (x - 1 >= 0) errRows[r1 + x - 1] += err
+                    errRows[r1 + x] += err
+                    if (x + 1 < width) errRows[r1 + x + 1] += err
                 }
                 if (y + 2 < height) {
-                    work[idx + 2 * width] += err
+                    errRows[r2 + x] += err
                 }
             }
+            java.util.Arrays.fill(errRows, r0, r0 + width, 0f)
+            val tmp = r0
+            r0 = r1
+            r1 = r2
+            r2 = tmp
         }
         return out
     }
@@ -475,22 +513,27 @@ object XtcBuilder {
         val plane1Offset = XTH_HEADER_SIZE
         val plane2Offset = XTH_HEADER_SIZE + planeSize
 
-        for (colIdx in 0 until width) {
-            val x = width - 1 - colIdx
-            val colByteBase = colIdx * colBytes
-            for (y in 0 until height) {
-                val level = quantizedLevels[y * width + x].toInt() and 0x03
-                val bit1 = (level shr 1) and 1
-                val bit2 = level and 1
-                val bytePos = colByteBase + (y shr 3)
-                val bitMask = 1 shl (7 - (y and 7))
-                if (bit1 != 0) {
-                    blob[plane1Offset + bytePos] = (blob[plane1Offset + bytePos].toInt() or bitMask).toByte()
+        // Process 8-row horizontal strips so quantizedLevels reads stay cache-friendly
+        var y = 0
+        var byteIdx = 0
+        while (y < height) {
+            val limit = minOf(8, height - y)
+            for (colIdx in 0 until width) {
+                val x = width - 1 - colIdx
+                var p1 = 0
+                var p2 = 0
+                for (bit in 0 until limit) {
+                    val level = quantizedLevels[(y + bit) * width + x].toInt() and 0x03
+                    val bitMask = 1 shl (7 - bit)
+                    if ((level and 2) != 0) p1 = p1 or bitMask
+                    if ((level and 1) != 0) p2 = p2 or bitMask
                 }
-                if (bit2 != 0) {
-                    blob[plane2Offset + bytePos] = (blob[plane2Offset + bytePos].toInt() or bitMask).toByte()
-                }
+                val pos = colIdx * colBytes + byteIdx
+                blob[plane1Offset + pos] = p1.toByte()
+                blob[plane2Offset + pos] = p2.toByte()
             }
+            y += 8
+            byteIdx++
         }
         return blob
     }
@@ -556,9 +599,10 @@ object XtcBuilder {
                 val metadataOffset = buf.getLong(16)
                 val indexOffset = buf.getLong(24)
 
+                val fileLen = file.length()
                 var title = ""
                 var author = ""
-                if (hasMetadata && metadataOffset >= HEADER_SIZE && file.length() >= metadataOffset + METADATA_SIZE) {
+                if (hasMetadata && metadataOffset >= HEADER_SIZE && fileLen >= METADATA_SIZE && fileLen - METADATA_SIZE >= metadataOffset) {
                     raf.seek(metadataOffset)
                     val meta = ByteArray(METADATA_SIZE)
                     raf.readFully(meta)
@@ -568,7 +612,7 @@ object XtcBuilder {
 
                 var w = 480
                 var h = 800
-                if (pageCount > 0 && file.length() >= indexOffset + PAGE_INDEX_ENTRY_SIZE) {
+                if (pageCount > 0 && indexOffset >= HEADER_SIZE && fileLen >= PAGE_INDEX_ENTRY_SIZE && fileLen - PAGE_INDEX_ENTRY_SIZE >= indexOffset) {
                     raf.seek(indexOffset)
                     val idxEntry = ByteArray(PAGE_INDEX_ENTRY_SIZE)
                     raf.readFully(idxEntry)
@@ -604,8 +648,10 @@ object XtcBuilder {
                 val pageCount = buf.getShort(6).toInt() and 0xFFFF
                 if (pageIndex >= pageCount) return null
                 val indexOffset = buf.getLong(24)
+                if (indexOffset < HEADER_SIZE) return null
+                val fileLen = file.length()
                 val entryOffset = indexOffset + pageIndex.toLong() * PAGE_INDEX_ENTRY_SIZE
-                if (entryOffset < HEADER_SIZE || entryOffset + PAGE_INDEX_ENTRY_SIZE > file.length()) return null
+                if (entryOffset < HEADER_SIZE || fileLen < PAGE_INDEX_ENTRY_SIZE || entryOffset > fileLen - PAGE_INDEX_ENTRY_SIZE) return null
 
                 raf.seek(entryOffset)
                 val entry = ByteArray(PAGE_INDEX_ENTRY_SIZE)
@@ -613,7 +659,7 @@ object XtcBuilder {
                 val entryBuf = ByteBuffer.wrap(entry).order(ByteOrder.LITTLE_ENDIAN)
                 val pageOffset = entryBuf.getLong(0)
                 val pageSize = entryBuf.getInt(8)
-                if (pageSize < XTH_HEADER_SIZE || pageOffset + pageSize > file.length() || pageSize > 4_000_000) return null
+                if (pageOffset < 0 || pageSize < XTH_HEADER_SIZE || pageSize > 4_000_000 || pageOffset > file.length() - pageSize) return null
 
                 raf.seek(pageOffset)
                 val xthHeader = ByteArray(XTH_HEADER_SIZE)
@@ -698,6 +744,66 @@ object XtcBuilder {
      * Decodes Page 1 of an .xtch file into a preview Bitmap (or null if invalid).
      */
     fun decodeFirstPageBitmap(file: File): Bitmap? = decodePageBitmap(file, pageIndex = 0)
+
+    /**
+     * Quantizes an ARGB [bitmap] into CrossPoint's 4-level E-Ink palette using
+     * Atkinson dithering inside [photoRects] and crisp black text outside them.
+     */
+    fun quantizeBitmapToEInkPreview(
+        bitmap: Bitmap,
+        photoRects: List<Rect> = emptyList(),
+        scratch: XthScratchBuffers? = null
+    ): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixelCount = w * h
+        val pixels = if (scratch != null && scratch.pixels.size >= pixelCount) {
+            scratch.pixels
+        } else {
+            IntArray(pixelCount)
+        }
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val photoMask = if (photoRects.isNotEmpty()) {
+            val mask = if (scratch != null && scratch.photoMask.size >= pixelCount) {
+                java.util.Arrays.fill(scratch.photoMask, 0, pixelCount, false)
+                scratch.photoMask
+            } else {
+                BooleanArray(pixelCount)
+            }
+            for (rect in photoRects) {
+                val left = rect.left.coerceIn(0, w)
+                val right = rect.right.coerceIn(0, w)
+                val top = rect.top.coerceIn(0, h)
+                val bottom = rect.bottom.coerceIn(0, h)
+                for (py in top until bottom) {
+                    val rowOffset = py * w
+                    for (px in left until right) {
+                        mask[rowOffset + px] = true
+                    }
+                }
+            }
+            mask
+        } else null
+
+        val levels = pixelsToLevels(
+            pixels = pixels,
+            width = w,
+            height = h,
+            photoMask = photoMask,
+            scratch = scratch
+        )
+        val palette = intArrayOf(
+            0xFFFFFFFF.toInt(), // LEVEL_WHITE (0)
+            0xFF555555.toInt(), // LEVEL_DARK_GRAY (1)
+            0xFFAAAAAA.toInt(), // LEVEL_LIGHT_GRAY (2)
+            0xFF000000.toInt()  // LEVEL_BLACK (3)
+        )
+        for (idx in 0 until pixelCount) {
+            pixels[idx] = palette[levels[idx].toInt() and 0x03]
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.RGB_565)
+    }
 
     private fun fixedUtf8Bytes(text: String, maxBytes: Int): ByteArray {
         val out = ByteArray(maxBytes)

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -28,6 +29,7 @@ import com.crosssend.app.util.SafeLogger
 import com.crosssend.app.util.UrlSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -51,18 +53,43 @@ data class StagedShareFile(
     val mimeType: String?
 )
 
+sealed interface ShareProcessOutcome {
+    data object Success : ShareProcessOutcome
+    data object PaywallOrLoginRequired : ShareProcessOutcome
+    data class RetryableError(val message: String) : ShareProcessOutcome
+    data class PermanentError(val message: String) : ShareProcessOutcome
+}
+
 class DocumentProcessor(private val context: Context) {
     private val tag = "DocumentProcessor"
     private val notificationCounter = AtomicInteger(1000)
-    private val imageOptimizer = EInkImageOptimizer(context)
+    private val imageOptimizer: EInkImageOptimizer by lazy {
+        (context.applicationContext as? CrossSendApp)?.imageOptimizer ?: EInkImageOptimizer(context)
+    }
 
     companion object {
         const val CHANNEL_ID = "crosssend_progress_silent_v1"
         const val CHANNEL_ALERTS_ID = "crosssend_alerts_silent_v1"
+        const val CHANNEL_ACTION_REQUIRED_ID = "crosssend_action_required_v1"
         internal const val MAX_ACSM_BYTES = 2 * 1024 * 1024
         internal const val MAX_HTML_BYTES = 15 * 1024 * 1024
         internal const val MAX_SLEEP_IMAGE_BYTES = 25 * 1024 * 1024
         internal const val MAX_FILE_COPY_BYTES = 150L * 1024 * 1024
+
+        internal fun hasZipMagicBytes(file: File): Boolean {
+            if (!file.exists() || file.length() < 4L) return false
+            val header = ByteArray(4)
+            val read = try {
+                file.inputStream().use { it.read(header) }
+            } catch (_: Exception) {
+                return false
+            }
+            return read >= 4 &&
+                header[0] == 0x50.toByte() &&
+                header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() &&
+                header[3] == 0x04.toByte()
+        }
 
         internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
             if (maxBytes < 0) return null
@@ -98,34 +125,42 @@ class DocumentProcessor(private val context: Context) {
             return total
         }
 
-        @SuppressLint("SdCardPath")
         fun isSafeSharedUri(context: Context, uri: Uri): Boolean {
-            val scheme = uri.scheme?.lowercase() ?: return false
-            if (scheme == "file") {
-                val path = uri.path ?: return false
-                val canonical = try { File(path).canonicalPath } catch (_: Exception) { return false }
-                val appDataDir = try { context.applicationInfo.dataDir?.let { File(it).canonicalPath } } catch (_: Exception) { null }
-                val filesDir = try { context.filesDir.canonicalPath } catch (_: Exception) { null }
-                val cacheDir = try { context.cacheDir.canonicalPath } catch (_: Exception) { null }
-                val devProtectedDir = try { context.applicationInfo.deviceProtectedDataDir?.let { File(it).canonicalPath } } catch (_: Exception) { null }
-                val extCacheDir = try { context.externalCacheDir?.canonicalPath } catch (_: Exception) { null }
-                val extFilesRoot = try { context.getExternalFilesDir(null)?.parentFile?.canonicalPath } catch (_: Exception) { null }
-                if (appDataDir != null && canonical.startsWith(appDataDir)) return false
-                if (filesDir != null && canonical.startsWith(filesDir)) return false
-                if (cacheDir != null && canonical.startsWith(cacheDir)) return false
-                if (devProtectedDir != null && canonical.startsWith(devProtectedDir)) return false
-                if (extCacheDir != null && canonical.startsWith(extCacheDir)) return false
-                if (extFilesRoot != null && canonical.startsWith(extFilesRoot)) return false
-                if (canonical.contains("/data/data/${context.packageName}") ||
-                    (canonical.contains("/data/user/") && canonical.contains(context.packageName))) return false
-                return true
-            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
             if (scheme == "content") {
-                val authority = uri.authority?.lowercase() ?: ""
-                if (authority.startsWith(context.packageName.lowercase())) return false
-                return true
+                return isSafeSharedContentAuthority(uri.authority, context.packageName)
             }
+            // Reject file:// and all other schemes to prevent symlink TOCTOU and private-storage exposure
             return false
+        }
+
+        internal fun isSafeSharedContentAuthority(authority: String?, packageName: String): Boolean {
+            val cleanAuthority = authority?.substringAfterLast('@')?.trim()?.lowercase(Locale.ROOT) ?: ""
+            if (cleanAuthority.isBlank()) return false
+            return !cleanAuthority.startsWith(packageName.lowercase(Locale.ROOT))
+        }
+
+        internal fun isSafeSharedFilePath(
+            canonicalPath: String,
+            packageName: String,
+            privateDirs: List<String>,
+            externalStorageRoots: List<String>
+        ): Boolean {
+            val blockedSystemRoots = listOf("/proc", "/sys", "/dev", "/data")
+            if (blockedSystemRoots.any { root -> canonicalPath == root || canonicalPath.startsWith("$root/") }) {
+                return false
+            }
+            if (privateDirs.any { dir -> canonicalPath == dir || canonicalPath.startsWith("$dir/") }) {
+                return false
+            }
+            if (canonicalPath.contains("/data/data/$packageName") ||
+                (canonicalPath.contains("/data/user/") && canonicalPath.contains(packageName))
+            ) {
+                return false
+            }
+            return externalStorageRoots.any { root ->
+                canonicalPath.startsWith("$root/")
+            }
         }
 
         fun normalizeExternalHttpsUrl(rawUrl: String, stripTracking: Boolean = true): String {
@@ -139,6 +174,34 @@ class DocumentProcessor(private val context: Context) {
             }
             return if (stripTracking) UrlSanitizer.stripTrackingParams(normalized) else normalized
         }
+
+        internal fun isDeduplicatableSourceUrl(sourceUrl: String?): Boolean {
+            val trimmed = sourceUrl?.trim() ?: return false
+            if (trimmed.isBlank()) return false
+            return !trimmed.equals("https://crosssend.local", ignoreCase = true)
+        }
+
+        internal fun isRetryableShareException(e: Throwable): Boolean {
+            if (e is CancellationException ||
+                e is PaywallOrLoginRequiredException ||
+                e is IllegalArgumentException ||
+                e is SecurityException
+            ) {
+                return false
+            }
+            if (e is java.io.IOException) {
+                val msg = e.message.orEmpty()
+                if (msg.startsWith("HTTP 4") ||
+                    msg.startsWith("Blocked ") ||
+                    msg.contains("exceeds limit", ignoreCase = true) ||
+                    msg.contains("exceeds maximum allowed size", ignoreCase = true)
+                ) {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
     }
 
     fun isSafeSharedUri(uri: Uri): Boolean = Companion.isSafeSharedUri(context, uri)
@@ -149,9 +212,24 @@ class DocumentProcessor(private val context: Context) {
 
     fun nextNotificationId(): Int = notificationCounter.incrementAndGet()
 
-    fun cleanupOrphanedCacheFiles(maxAgeMs: Long = 30L * 60L * 1000L) {
+    suspend fun cleanupOrphanedCacheFiles(maxAgeMs: Long = 30L * 60L * 1000L) {
         val cutoff = System.currentTimeMillis() - maxAgeMs
-        val stalePrefixes = listOf("xtch_build_", "xtch_stream_", "pdf_cover_", "sd_upload_", "sd_transfer_", "font_")
+        val stalePrefixes = listOf(
+            "xtch_build_",
+            "xtch_stream_",
+            "pdf_cover_",
+            "pdf_staged_",
+            "pdf_xtch_pages_",
+            "sd_upload_",
+            "sd_transfer_",
+            "font_",
+            "pdf_extract_",
+            "crosspoint_text_",
+            "crosspoint_bin_",
+            "img_dl_",
+            "xtch_with_cover_",
+            "xtch_cover_src_"
+        )
         try {
             context.cacheDir.listFiles()?.forEach { f ->
                 if (f.isFile && stalePrefixes.any { f.name.startsWith(it) } && f.lastModified() < cutoff) {
@@ -168,9 +246,50 @@ class DocumentProcessor(private val context: Context) {
             }
             val epubImagesDir = File(context.cacheDir, "epub_images")
             if (epubImagesDir.exists() && epubImagesDir.isDirectory) {
-                epubImagesDir.listFiles()?.forEach { img ->
-                    if (img.isFile && img.lastModified() < cutoff) {
-                        img.delete()
+                epubImagesDir.listFiles()?.forEach { child ->
+                    if (child.isFile && child.lastModified() < cutoff) {
+                        child.delete()
+                    }
+                }
+            }
+            listOf("rss_thumbs", "covers").forEach { cacheSub ->
+                val subDir = File(context.cacheDir, cacheSub)
+                if (subDir.exists() && subDir.isDirectory) {
+                    subDir.listFiles()?.forEach { child ->
+                        if (child.isFile && child.name.endsWith(".tmp") && child.lastModified() < cutoff) {
+                            child.delete()
+                        }
+                    }
+                }
+            }
+            val libraryDir = CrossSendApp.instance.libraryDir
+            if (libraryDir.exists() && libraryDir.isDirectory) {
+                libraryDir.listFiles()?.forEach { subDir ->
+                    if (subDir.isDirectory) {
+                        subDir.listFiles()?.forEach { file ->
+                            if (file.isFile && file.name.endsWith(".tmp") && file.lastModified() < cutoff) {
+                                file.delete()
+                            }
+                        }
+                    }
+                }
+                val coversDir = File(libraryDir, "covers")
+                if (coversDir.exists() && coversDir.isDirectory) {
+                    val activeCoverNames = try {
+                        CrossSendApp.instance.database.documentDao().getAllDocuments()
+                            .mapTo(HashSet()) { com.crosssend.app.util.EpubCoverLoader.safeCoverFileName(it.fileName) + ".jpg" }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (activeCoverNames != null) {
+                        coversDir.listFiles()?.forEach { file ->
+                            if (file.isFile && file.name.endsWith(".jpg") &&
+                                file.name !in activeCoverNames &&
+                                file.lastModified() < cutoff
+                            ) {
+                                file.delete()
+                            }
+                        }
                     }
                 }
             }
@@ -230,13 +349,15 @@ class DocumentProcessor(private val context: Context) {
         mimeType: String,
         renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
-        triggerSync: Boolean = true
-    ) = withContext(Dispatchers.IO) {
+        triggerSync: Boolean = true,
+        suppressRetryableErrorNotification: Boolean = false
+    ): ShareProcessOutcome = withContext(Dispatchers.IO) {
         val notificationId = nextNotificationId()
         try {
             if (streamUri != null && !isSafeSharedUri(streamUri)) {
-                showErrorNotification(notificationId, context.getString(R.string.proc_error_internal_access_denied))
-                return@withContext
+                val msg = context.getString(R.string.proc_error_internal_access_denied)
+                showErrorNotification(notificationId, msg)
+                return@withContext ShareProcessOutcome.PermanentError(msg)
             }
 
             val trimmedText = sharedText?.trim()
@@ -258,13 +379,14 @@ class DocumentProcessor(private val context: Context) {
             )
 
             if (urlMatch != null && !isExplicitDocFile) {
-                processWebUrl(
+                processWebUrlDetailed(
                     normalizeExternalHttpsUrl(urlMatch.value, stripTracking = shouldStripTracking()),
                     fallbackTitle = subject,
                     notificationId = notificationId,
                     triggerSync = triggerSync,
                     renderModeOverride = renderModeOverride,
-                    remoteFolderOverride = remoteFolderOverride
+                    remoteFolderOverride = remoteFolderOverride,
+                    suppressRetryableErrorNotification = suppressRetryableErrorNotification
                 )
             } else if (streamUri != null) {
                 val isImage = streamFileName.endsWith(".png") || streamFileName.endsWith(".jpg") ||
@@ -273,34 +395,41 @@ class DocumentProcessor(private val context: Context) {
                               streamUri.toString().contains("screenshot", ignoreCase = true)
 
                 if (isImage && urlMatch != null) {
-                    processWebUrl(
+                    processWebUrlDetailed(
                         normalizeExternalHttpsUrl(urlMatch.value, stripTracking = shouldStripTracking()),
                         fallbackTitle = subject,
                         notificationId = notificationId,
                         triggerSync = triggerSync,
                         renderModeOverride = renderModeOverride,
-                        remoteFolderOverride = remoteFolderOverride
+                        remoteFolderOverride = remoteFolderOverride,
+                        suppressRetryableErrorNotification = suppressRetryableErrorNotification
                     )
                 } else {
                     processFileUri(streamUri, mimeType, notificationId, remoteFolderOverride = remoteFolderOverride, triggerSync = triggerSync)
+                    ShareProcessOutcome.Success
                 }
             } else if (!trimmedText.isNullOrBlank()) {
                 if (urlMatch != null && (trimmedText == urlMatch.value || trimmedText.length < urlMatch.value.length + 300 || trimmedText.lines().size <= 3)) {
-                    processWebUrl(
+                    processWebUrlDetailed(
                         normalizeExternalHttpsUrl(urlMatch.value, stripTracking = shouldStripTracking()),
                         fallbackTitle = subject,
                         notificationId = notificationId,
                         triggerSync = triggerSync,
                         renderModeOverride = renderModeOverride,
-                        remoteFolderOverride = remoteFolderOverride
+                        remoteFolderOverride = remoteFolderOverride,
+                        suppressRetryableErrorNotification = suppressRetryableErrorNotification
                     )
                 } else if (isHtmlContent(trimmedText) || mimeType.contains("html", ignoreCase = true)) {
                     processHtmlContent(trimmedText, baseUrl = null, subject = subject, notificationId = notificationId, remoteFolderOverride = remoteFolderOverride, triggerSync = triggerSync)
+                    ShareProcessOutcome.Success
                 } else {
                     processEmailOrText(subject, sharedText, notificationId, remoteFolderOverride = remoteFolderOverride, triggerSync = triggerSync)
+                    ShareProcessOutcome.Success
                 }
             } else {
-                showErrorNotification(notificationId, context.getString(R.string.proc_error_no_shareable_content))
+                val msg = context.getString(R.string.proc_error_no_shareable_content)
+                showErrorNotification(notificationId, msg)
+                ShareProcessOutcome.PermanentError(msg)
             }
         } catch (e: Exception) {
             if (e is CancellationException) {
@@ -308,7 +437,14 @@ class DocumentProcessor(private val context: Context) {
                 throw e
             }
             SafeLogger.e(tag, "handleShare failed", e)
-            showErrorNotification(notificationId, context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage)))
+            val errMsg = context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage))
+            if (suppressRetryableErrorNotification && isRetryableShareException(e)) {
+                dismissNotification(notificationId)
+                ShareProcessOutcome.RetryableError(errMsg)
+            } else {
+                showErrorNotification(notificationId, errMsg)
+                ShareProcessOutcome.PermanentError(errMsg)
+            }
         }
     }
 
@@ -319,9 +455,11 @@ class DocumentProcessor(private val context: Context) {
         mimeType: String,
         renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
-        triggerSync: Boolean = true
-    ) = withContext(Dispatchers.IO) {
-        try {
+        triggerSync: Boolean = true,
+        cleanupStagedFiles: Boolean = true,
+        suppressRetryableErrorNotification: Boolean = false
+    ): ShareProcessOutcome = withContext(Dispatchers.IO) {
+        val outcome = try {
             if (stagedFiles.isEmpty()) {
                 handleShare(
                     subject = subject,
@@ -330,12 +468,10 @@ class DocumentProcessor(private val context: Context) {
                     mimeType = mimeType,
                     renderModeOverride = renderModeOverride,
                     remoteFolderOverride = remoteFolderOverride,
-                    triggerSync = triggerSync
+                    triggerSync = triggerSync,
+                    suppressRetryableErrorNotification = suppressRetryableErrorNotification
                 )
-                return@withContext
-            }
-
-            if (stagedFiles.size == 1) {
+            } else if (stagedFiles.size == 1) {
                 handleSingleStagedShare(
                     staged = stagedFiles.first(),
                     subject = subject,
@@ -344,11 +480,15 @@ class DocumentProcessor(private val context: Context) {
                     notificationId = nextNotificationId(),
                     renderModeOverride = renderModeOverride,
                     remoteFolderOverride = remoteFolderOverride,
-                    triggerSync = triggerSync
+                    triggerSync = triggerSync,
+                    suppressRetryableErrorNotification = suppressRetryableErrorNotification
                 )
             } else {
+                var firstRetryable: ShareProcessOutcome.RetryableError? = null
+                var firstPermanent: ShareProcessOutcome.PermanentError? = null
+                var hasPaywall = false
                 for (staged in stagedFiles) {
-                    handleSingleStagedShare(
+                    val itemOutcome = handleSingleStagedShare(
                         staged = staged,
                         subject = subject,
                         sharedText = sharedText,
@@ -356,13 +496,27 @@ class DocumentProcessor(private val context: Context) {
                         notificationId = nextNotificationId(),
                         renderModeOverride = renderModeOverride,
                         remoteFolderOverride = remoteFolderOverride,
-                        triggerSync = triggerSync
+                        triggerSync = triggerSync,
+                        suppressRetryableErrorNotification = suppressRetryableErrorNotification
                     )
+                    when (itemOutcome) {
+                        is ShareProcessOutcome.RetryableError -> if (firstRetryable == null) firstRetryable = itemOutcome
+                        is ShareProcessOutcome.PermanentError -> if (firstPermanent == null) firstPermanent = itemOutcome
+                        ShareProcessOutcome.PaywallOrLoginRequired -> hasPaywall = true
+                        ShareProcessOutcome.Success -> Unit
+                    }
                 }
+                firstRetryable
+                    ?: firstPermanent
+                    ?: if (hasPaywall) ShareProcessOutcome.PaywallOrLoginRequired else ShareProcessOutcome.Success
             }
-        } finally {
+        } catch (e: CancellationException) {
+            throw e
+        }
+        if (cleanupStagedFiles && outcome !is ShareProcessOutcome.RetryableError) {
             cleanupStagedFiles(stagedFiles)
         }
+        outcome
     }
 
     private suspend fun handleSingleStagedShare(
@@ -373,9 +527,10 @@ class DocumentProcessor(private val context: Context) {
         notificationId: Int,
         renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
-        triggerSync: Boolean = true
-    ) {
-        try {
+        triggerSync: Boolean = true,
+        suppressRetryableErrorNotification: Boolean = false
+    ): ShareProcessOutcome {
+        return try {
             val trimmedText = sharedText?.trim()
             val urlRegex = "(https?://[\\w\\d:#@%/;$()~_?\\+-=\\\\\\.&]+)".toRegex()
             val urlMatch = trimmedText?.let { urlRegex.find(it) }
@@ -390,13 +545,14 @@ class DocumentProcessor(private val context: Context) {
                 effectiveMime.contains("adobe.adept", ignoreCase = true)
 
             if (urlMatch != null && !isExplicitDocFile) {
-                processWebUrl(
+                processWebUrlDetailed(
                     normalizeExternalHttpsUrl(urlMatch.value, stripTracking = shouldStripTracking()),
                     fallbackTitle = subject,
                     notificationId = notificationId,
                     triggerSync = triggerSync,
                     renderModeOverride = renderModeOverride,
-                    remoteFolderOverride = remoteFolderOverride
+                    remoteFolderOverride = remoteFolderOverride,
+                    suppressRetryableErrorNotification = suppressRetryableErrorNotification
                 )
             } else {
                 val isImage = lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
@@ -405,16 +561,25 @@ class DocumentProcessor(private val context: Context) {
                     lowerName.contains("screenshot")
 
                 if (isImage && urlMatch != null) {
-                    processWebUrl(
+                    processWebUrlDetailed(
                         normalizeExternalHttpsUrl(urlMatch.value, stripTracking = shouldStripTracking()),
                         fallbackTitle = subject,
                         notificationId = notificationId,
                         triggerSync = triggerSync,
                         renderModeOverride = renderModeOverride,
-                        remoteFolderOverride = remoteFolderOverride
+                        remoteFolderOverride = remoteFolderOverride,
+                        suppressRetryableErrorNotification = suppressRetryableErrorNotification
                     )
                 } else {
-                    processStagedFile(staged, effectiveMime, notificationId, remoteFolderOverride = remoteFolderOverride, triggerSync = triggerSync)
+                    processStagedFile(
+                        staged,
+                        effectiveMime,
+                        notificationId,
+                        renderModeOverride = renderModeOverride,
+                        remoteFolderOverride = remoteFolderOverride,
+                        triggerSync = triggerSync
+                    )
+                    ShareProcessOutcome.Success
                 }
             }
         } catch (e: Exception) {
@@ -423,11 +588,18 @@ class DocumentProcessor(private val context: Context) {
                 throw e
             }
             SafeLogger.e(tag, "handleStagedShare failed", e)
-            showErrorNotification(notificationId, context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage)))
+            val errMsg = context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage))
+            if (suppressRetryableErrorNotification && isRetryableShareException(e)) {
+                dismissNotification(notificationId)
+                ShareProcessOutcome.RetryableError(errMsg)
+            } else {
+                showErrorNotification(notificationId, errMsg)
+                ShareProcessOutcome.PermanentError(errMsg)
+            }
         }
     }
 
-    private fun cleanupStagedFiles(stagedFiles: List<StagedShareFile>) {
+    internal fun cleanupStagedFiles(stagedFiles: List<StagedShareFile>) {
         val sharesRootCanonical = try {
             File(context.cacheDir, "incoming_shares").canonicalPath
         } catch (_: Exception) {
@@ -460,6 +632,67 @@ class DocumentProcessor(private val context: Context) {
         return CrossSendApp.instance.database.domainPreferenceDao().getRenderModeForHost(host) ?: fallback
     }
 
+    private suspend fun ensureProcessingPlaceholder(
+        title: String,
+        author: String?,
+        sourceUrl: String,
+        renderMode: RenderMode,
+        existingDoc: DocumentEntity?
+    ): DocumentEntity {
+        val app = CrossSendApp.instance
+        val dao = app.database.documentDao()
+        return app.reconcileMutex.withLock {
+            val existing = existingDoc?.let { dao.getById(it.id) ?: it }
+                ?: sourceUrl.takeIf { isDeduplicatableSourceUrl(it) }?.let { dao.findBySourceUrl(it) }
+            if (existing != null) {
+                val updated = existing.copy(
+                    title = existing.title.ifBlank { title },
+                    author = existing.author ?: author,
+                    archivedAt = null,
+                    syncStatus = SyncStatus.PROCESSING,
+                    syncError = null,
+                    renderMode = renderMode,
+                    addedAt = System.currentTimeMillis()
+                )
+                dao.update(updated)
+                updated
+            } else {
+                val placeholder = DocumentEntity(
+                    title = title,
+                    author = author ?: DomainHostUtils.normalizeHost(sourceUrl),
+                    sourceUrl = sourceUrl,
+                    type = DocumentType.ARTICLE,
+                    localPath = "",
+                    fileName = "",
+                    remotePath = "",
+                    fileSizeBytes = 0L,
+                    createdAt = System.currentTimeMillis(),
+                    syncStatus = SyncStatus.PROCESSING,
+                    renderMode = renderMode
+                )
+                val newId = dao.insert(placeholder)
+                placeholder.copy(id = newId)
+            }
+        }
+    }
+
+    private suspend fun markPlaceholderFailed(placeholderId: Long?, errorMessage: String) {
+        if (placeholderId == null) return
+        try {
+            val dao = CrossSendApp.instance.database.documentDao()
+            val current = dao.getById(placeholderId) ?: return
+            if (current.syncStatus == SyncStatus.PROCESSING) {
+                dao.updateSyncStatus(
+                    current.id,
+                    SyncStatus.FAILED,
+                    SafeLogger.sanitizeMessage(errorMessage)
+                )
+            }
+        } catch (e: Exception) {
+            SafeLogger.w(tag, "Failed to update placeholder status", e)
+        }
+    }
+
     private suspend fun upsertArticleDocument(
         title: String,
         author: String?,
@@ -474,7 +707,9 @@ class DocumentProcessor(private val context: Context) {
     ) {
         val app = CrossSendApp.instance
         val remotePath = buildRemoteFilePath(DocumentType.ARTICLE, fileName, remoteFolderOverride)
-        val existing = existingById ?: sourceUrl?.let { app.database.documentDao().findBySourceUrl(it) }
+        val existing = existingById ?: sourceUrl
+            ?.takeIf { isDeduplicatableSourceUrl(it) }
+            ?.let { app.database.documentDao().findBySourceUrl(it) }
         if (existing != null) {
             if (existing.localPath != targetFile.absolutePath) {
                 try {
@@ -508,7 +743,8 @@ class DocumentProcessor(private val context: Context) {
                     syncError = null,
                     excerpt = excerpt ?: existing.excerpt,
                     renderMode = renderMode,
-                    pendingDeleteRemotePath = obsoleteRemote
+                    pendingDeleteRemotePath = obsoleteRemote,
+                    addedAt = System.currentTimeMillis()
                 )
             )
         } else {
@@ -539,44 +775,101 @@ class DocumentProcessor(private val context: Context) {
         notificationId: Int = nextNotificationId(),
         triggerSync: Boolean = true,
         remoteFolderOverride: String? = null
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = processWebUrlOriginalLayoutDetailed(
+        url = url,
+        fallbackTitle = fallbackTitle,
+        author = author,
+        publishedDate = publishedDate,
+        existingDoc = existingDoc,
+        notificationId = notificationId,
+        triggerSync = triggerSync,
+        remoteFolderOverride = remoteFolderOverride,
+        suppressRetryableErrorNotification = false
+    ) == ShareProcessOutcome.Success
+
+    internal suspend fun processWebUrlOriginalLayoutDetailed(
+        url: String,
+        fallbackTitle: String? = null,
+        author: String? = null,
+        publishedDate: Date? = null,
+        existingDoc: DocumentEntity? = null,
+        notificationId: Int = nextNotificationId(),
+        triggerSync: Boolean = true,
+        remoteFolderOverride: String? = null,
+        suppressRetryableErrorNotification: Boolean = false
+    ): ShareProcessOutcome = withContext(Dispatchers.IO) {
         val app = CrossSendApp.instance
         val progressTitle = fallbackTitle ?: existingDoc?.title ?: "CrossSend"
-        showProgressNotification(notificationId, progressTitle, context.getString(R.string.proc_progress_rendering_layout), indeterminate = true)
+        var placeholderDoc: DocumentEntity? = null
 
         try {
-            require(EInkImageOptimizer.isSafeHttpsExternalUrl(url)) {
-                "Invalid or internal URL blocked: ${SafeLogger.redactUrl(url)}"
+            val normalizedUrl = normalizeExternalHttpsUrl(url, stripTracking = currentSettings().stripTrackingParams)
+            require(EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedUrl)) {
+                "Invalid or internal URL blocked: ${SafeLogger.redactUrl(normalizedUrl)}"
             }
-            val slugTitle = app.articleExtractor.extractTitleFromUrlSlug(url)
+            val slugTitle = app.articleExtractor.extractTitleFromUrlSlug(normalizedUrl)
             val initialTitle = fallbackTitle?.takeIf { it.isNotBlank() }
                 ?: existingDoc?.title?.takeIf { it.isNotBlank() }
                 ?: slugTitle
                 ?: context.getString(R.string.proc_default_web_article_title)
+
+            placeholderDoc = ensureProcessingPlaceholder(
+                title = initialTitle,
+                author = author ?: existingDoc?.author,
+                sourceUrl = normalizedUrl,
+                renderMode = RenderMode.ORIGINAL_LAYOUT,
+                existingDoc = existingDoc
+            )
+            showProgressNotification(
+                notificationId = notificationId,
+                title = progressTitle,
+                message = context.getString(R.string.proc_progress_rendering_layout),
+                indeterminate = true,
+                sourceUrl = normalizedUrl,
+                docId = placeholderDoc.id,
+                isOriginalLayout = true
+            )
 
             val articlesDir = File(app.libraryDir, "articles").apply { mkdirs() }
             val tempXtchFile = File.createTempFile("xtch_build_", ".xtch", context.cacheDir)
             var stagedFinalTmp: File? = null
             var renderRes: XtchRenderResult? = null
             var optCover: OptimizedImage? = null
+            val existingCoverFile = com.crosssend.app.util.EpubCoverLoader.getExistingCoverFileForDocument(context, existingDoc)
+            val isTempExtractedCover = existingCoverFile != null &&
+                existingCoverFile.parentFile?.canonicalPath == context.cacheDir.canonicalPath
 
             try {
+                val renderStartMs = System.currentTimeMillis()
                 renderRes = WebPageXtchRenderer.renderUrlToXtch(
                     context = context,
-                    url = url,
+                    url = normalizedUrl,
                     outputFile = tempXtchFile,
                     title = initialTitle,
-                    author = author ?: existingDoc?.author ?: DomainHostUtils.normalizeHost(url)
+                    author = author ?: existingDoc?.author,
+                    existingCoverFile = existingCoverFile
                 )
                 val validRes = renderRes
                 if (validRes == null || !tempXtchFile.exists()) {
-                    showErrorNotification(notificationId, context.getString(R.string.proc_error_xtch_failed))
-                    return@withContext false
+                    val timedOut = System.currentTimeMillis() - renderStartMs >= 72_000L
+                    val msg = context.getString(
+                        if (timedOut) R.string.proc_error_xtch_timeout else R.string.proc_error_xtch_failed
+                    )
+                    markPlaceholderFailed(placeholderDoc.id, msg)
+                    showErrorNotification(
+                        notificationId = notificationId,
+                        error = msg,
+                        sourceUrl = normalizedUrl,
+                        articleTitle = initialTitle,
+                        docId = placeholderDoc.id,
+                        isOriginalLayout = true
+                    )
+                    return@withContext ShareProcessOutcome.PermanentError(msg)
                 }
 
                 val effectiveDate = publishedDate
                     ?: validRes.publishedDate
-                    ?: extractTimestampFromUrl(url)
+                    ?: extractTimestampFromUrl(normalizedUrl)
                     ?: Date()
                 val timestamp = DateUtils.formatForFilename(effectiveDate)
 
@@ -586,11 +879,14 @@ class DocumentProcessor(private val context: Context) {
                         ?: validRes.title?.takeIf { it.isNotBlank() }
                         ?: initialTitle
                 )
+                val effectiveAuthor = author ?: existingDoc?.author ?: validRes.author ?: DomainHostUtils.normalizeHost(normalizedUrl)
                 val finalFileName = "${timestamp}_${sanitizeFilename(effectiveTitle)}.xtch"
                 val finalFile = ensureInsideDirectory(File(articlesDir, finalFileName), articlesDir)
                 val tmpDest = ensureInsideDirectory(File(articlesDir, "${finalFileName}.tmp"), articlesDir)
                 stagedFinalTmp = tmpDest
-                tempXtchFile.copyTo(tmpDest, overwrite = true)
+                if (!tempXtchFile.renameTo(tmpDest)) {
+                    tempXtchFile.copyTo(tmpDest, overwrite = true)
+                }
 
                 val preservedCover = com.crosssend.app.util.EpubCoverLoader.preserveOrExtractCoverForNewFileName(
                     context = context,
@@ -598,24 +894,29 @@ class DocumentProcessor(private val context: Context) {
                     newDocFileName = finalFileName
                 )
                 if (!preservedCover) {
-                    val leadUrl = validRes.leadImageUrl
-                    val imgSettings = currentSettings()
-                    optCover = if (!leadUrl.isNullOrBlank()) {
-                        try {
-                            imageOptimizer.optimizeImage(
-                                leadUrl,
-                                index = 0,
-                                isCover = true,
-                                maxDimOverride = imgSettings.imageMaxDim,
-                                jpegQualityOverride = imgSettings.imageJpegQuality
-                            )
-                        } catch (_: Exception) {
-                            null
+                    val directColorCover = validRes.colorCoverFile?.takeIf { it.exists() }
+                    if (directColorCover != null) {
+                        com.crosssend.app.util.EpubCoverLoader.saveColorCoverForDocument(context, finalFileName, directColorCover)
+                    } else {
+                        val leadUrl = validRes.leadImageUrl
+                        val imgSettings = currentSettings()
+                        optCover = if (!leadUrl.isNullOrBlank()) {
+                            try {
+                                imageOptimizer.optimizeImage(
+                                    leadUrl,
+                                    index = 0,
+                                    isCover = true,
+                                    maxDimOverride = imgSettings.imageMaxDim,
+                                    jpegQualityOverride = imgSettings.imageJpegQuality
+                                )
+                            } catch (_: Exception) {
+                                null
+                            }
+                        } else null
+                        val downloadedCover = optCover?.colorCoverFile ?: optCover?.localFile
+                        if (downloadedCover != null && downloadedCover.exists()) {
+                            com.crosssend.app.util.EpubCoverLoader.saveColorCoverForDocument(context, finalFileName, downloadedCover)
                         }
-                    } else null
-                    val downloadedCover = optCover?.colorCoverFile ?: optCover?.localFile
-                    if (downloadedCover != null && downloadedCover.exists()) {
-                        com.crosssend.app.util.EpubCoverLoader.saveColorCoverForDocument(context, finalFileName, downloadedCover)
                     }
                 }
 
@@ -623,14 +924,14 @@ class DocumentProcessor(private val context: Context) {
                     moveTempFileAtomically(tmpDest, finalFile)
                     upsertArticleDocument(
                         title = effectiveTitle,
-                        author = author ?: existingDoc?.author ?: DomainHostUtils.normalizeHost(url),
-                        sourceUrl = url,
+                        author = effectiveAuthor,
+                        sourceUrl = normalizedUrl,
                         targetFile = finalFile,
                         fileName = finalFileName,
                         excerpt = validRes.excerpt,
                         renderMode = RenderMode.ORIGINAL_LAYOUT,
                         publishedTimestamp = effectiveDate.time,
-                        existingById = existingDoc,
+                        existingById = placeholderDoc ?: existingDoc,
                         remoteFolderOverride = remoteFolderOverride
                     )
                 }
@@ -644,22 +945,40 @@ class DocumentProcessor(private val context: Context) {
                 } else {
                     dismissNotification(notificationId)
                 }
-                true
+                ShareProcessOutcome.Success
             } finally {
                 tempXtchFile.delete()
                 if (stagedFinalTmp?.exists() == true) stagedFinalTmp.delete()
+                if (isTempExtractedCover) existingCoverFile?.delete()
                 optCover?.localFile?.delete()
                 optCover?.colorCoverFile?.delete()
                 renderRes?.colorCoverFile?.delete()
             }
         } catch (e: Exception) {
             if (e is CancellationException) {
+                withContext(NonCancellable) {
+                    markPlaceholderFailed(placeholderDoc?.id, context.getString(R.string.proc_error_interrupted))
+                }
                 dismissNotification(notificationId)
                 throw e
             }
             SafeLogger.e(tag, "processWebUrlOriginalLayout failed", e)
-            showErrorNotification(notificationId, context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage)))
-            false
+            val errMsg = context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage))
+            markPlaceholderFailed(placeholderDoc?.id, errMsg)
+            if (suppressRetryableErrorNotification && isRetryableShareException(e)) {
+                dismissNotification(notificationId)
+                ShareProcessOutcome.RetryableError(errMsg)
+            } else {
+                showErrorNotification(
+                    notificationId = notificationId,
+                    error = errMsg,
+                    sourceUrl = url,
+                    articleTitle = fallbackTitle ?: existingDoc?.title,
+                    docId = placeholderDoc?.id,
+                    isOriginalLayout = true
+                )
+                ShareProcessOutcome.PermanentError(errMsg)
+            }
         }
     }
 
@@ -694,7 +1013,11 @@ class DocumentProcessor(private val context: Context) {
         } else {
             showProgressNotification(notifId, doc.title, context.getString(R.string.proc_progress_reading_article), indeterminate = true)
             try {
-                val (article, rawHtml) = app.articleExtractor.extractFromUrlWithRaw(url, stripTracking = shouldStripTracking())
+                val (article, rawHtml) = app.articleExtractor.extractFromUrlWithRaw(
+                url,
+                stripTracking = shouldStripTracking(),
+                allowCookies = true
+            )
                 val finalTitle = doc.title.ifBlank { article.title }
                 processExtractedArticle(
                     article = article.copy(title = finalTitle),
@@ -752,28 +1075,78 @@ class DocumentProcessor(private val context: Context) {
         notificationId: Int = nextNotificationId(),
         triggerSync: Boolean = true,
         renderModeOverride: RenderMode? = null,
-        remoteFolderOverride: String? = null
-    ): Boolean = withContext(Dispatchers.IO) {
+        remoteFolderOverride: String? = null,
+        existingDoc: DocumentEntity? = null,
+        allowCookies: Boolean = true
+    ): Boolean = processWebUrlDetailed(
+        url = url,
+        fallbackTitle = fallbackTitle,
+        notificationId = notificationId,
+        triggerSync = triggerSync,
+        renderModeOverride = renderModeOverride,
+        remoteFolderOverride = remoteFolderOverride,
+        suppressRetryableErrorNotification = false,
+        existingDoc = existingDoc,
+        allowCookies = allowCookies
+    ) == ShareProcessOutcome.Success
+
+    internal suspend fun processWebUrlDetailed(
+        url: String,
+        fallbackTitle: String? = null,
+        notificationId: Int = nextNotificationId(),
+        triggerSync: Boolean = true,
+        renderModeOverride: RenderMode? = null,
+        remoteFolderOverride: String? = null,
+        suppressRetryableErrorNotification: Boolean = false,
+        existingDoc: DocumentEntity? = null,
+        allowCookies: Boolean = true
+    ): ShareProcessOutcome = withContext(Dispatchers.IO) {
         val app = CrossSendApp.instance
+        var placeholderDoc: DocumentEntity? = null
         try {
             require(EInkImageOptimizer.isSafeHttpsExternalUrl(url)) {
                 "Invalid or internal URL blocked: ${SafeLogger.redactUrl(url)}"
             }
             val effectiveMode = renderModeOverride ?: resolveRenderModeForUrl(url)
             if (effectiveMode == RenderMode.ORIGINAL_LAYOUT) {
-                return@withContext processWebUrlOriginalLayout(
+                return@withContext processWebUrlOriginalLayoutDetailed(
                     url = url,
                     fallbackTitle = fallbackTitle,
-                    author = null,
+                    author = existingDoc?.author,
                     publishedDate = null,
+                    existingDoc = existingDoc,
                     notificationId = notificationId,
                     triggerSync = triggerSync,
-                    remoteFolderOverride = remoteFolderOverride
+                    remoteFolderOverride = remoteFolderOverride,
+                    suppressRetryableErrorNotification = suppressRetryableErrorNotification
                 )
             }
-            showProgressNotification(notificationId, "CrossSend", context.getString(R.string.proc_progress_reading_article), indeterminate = true)
+            val initialTitle = fallbackTitle?.takeIf { it.isNotBlank() }
+                ?: existingDoc?.title?.takeIf { it.isNotBlank() }
+                ?: app.articleExtractor.extractTitleFromUrlSlug(url)
+                ?: context.getString(R.string.proc_default_web_article_title)
+            placeholderDoc = ensureProcessingPlaceholder(
+                title = initialTitle,
+                author = existingDoc?.author,
+                sourceUrl = url,
+                renderMode = RenderMode.READER,
+                existingDoc = existingDoc
+            )
+            showProgressNotification(
+                notificationId = notificationId,
+                title = initialTitle,
+                message = context.getString(R.string.proc_progress_reading_article),
+                indeterminate = true,
+                sourceUrl = url,
+                docId = placeholderDoc.id,
+                isOriginalLayout = false
+            )
 
-            val (article, rawHtml) = app.articleExtractor.extractFromUrlWithRaw(url, stripTracking = shouldStripTracking())
+            val (article, rawHtml) = app.articleExtractor.extractFromUrlWithRaw(
+                url,
+                stripTracking = shouldStripTracking(),
+                allowCookies = allowCookies
+            )
             val cleanedArticleTitle = app.articleExtractor.cleanTitle(article.title)
             val cleanedFallbackTitle = fallbackTitle?.let { app.articleExtractor.cleanTitle(it) }
 
@@ -784,28 +1157,60 @@ class DocumentProcessor(private val context: Context) {
             }
             val effectiveTitle = app.articleExtractor.sanitizeDocumentTitle(rawEffectiveTitle)
             val finalArticle = article.copy(title = effectiveTitle)
-            processExtractedArticle(
+            val processed = processExtractedArticle(
                 article = finalArticle,
                 notificationId = notificationId,
                 rawInput = rawHtml,
                 sourceType = "WEB_URL",
                 inputSubject = fallbackTitle,
                 triggerSync = triggerSync,
-                remoteFolderOverride = remoteFolderOverride
+                remoteFolderOverride = remoteFolderOverride,
+                existingDoc = placeholderDoc
             )
+            if (processed) {
+                ShareProcessOutcome.Success
+            } else {
+                val errMsg = context.getString(R.string.proc_error_epub_failed)
+                markPlaceholderFailed(placeholderDoc.id, errMsg)
+                ShareProcessOutcome.PermanentError(errMsg)
+            }
         } catch (paywallEx: PaywallOrLoginRequiredException) {
             SafeLogger.d(tag, "Paywall / Login detected for ${SafeLogger.redactUrl(url)}")
-            showPaywallLoginNotification(notificationId, url, paywallEx.articleTitle ?: fallbackTitle)
-            app.webArticleLoginRequest.value = com.crosssend.app.WebArticleLoginRequest(url, paywallEx.articleTitle ?: fallbackTitle)
-            false
+            withContext(NonCancellable) {
+                markPlaceholderFailed(placeholderDoc?.id, context.getString(R.string.proc_login_required_text))
+            }
+            showPaywallLoginNotification(notificationId, url, paywallEx.articleTitle ?: fallbackTitle, docId = placeholderDoc?.id)
+            app.webArticleLoginRequest.value = com.crosssend.app.WebArticleLoginRequest(
+                url = url,
+                title = paywallEx.articleTitle ?: fallbackTitle,
+                existingDocId = placeholderDoc?.id
+            )
+            ShareProcessOutcome.PaywallOrLoginRequired
         } catch (e: Exception) {
             if (e is CancellationException) {
+                withContext(NonCancellable) {
+                    markPlaceholderFailed(placeholderDoc?.id, context.getString(R.string.proc_error_interrupted))
+                }
                 dismissNotification(notificationId)
                 throw e
             }
             SafeLogger.e(tag, "processWebUrl failed", e)
-            showErrorNotification(notificationId, context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage)))
-            false
+            val errMsg = context.getString(R.string.proc_error_prefix, SafeLogger.sanitizeMessage(e.localizedMessage))
+            markPlaceholderFailed(placeholderDoc?.id, errMsg)
+            if (suppressRetryableErrorNotification && isRetryableShareException(e)) {
+                dismissNotification(notificationId)
+                ShareProcessOutcome.RetryableError(errMsg)
+            } else {
+                showErrorNotification(
+                    notificationId = notificationId,
+                    error = errMsg,
+                    sourceUrl = url,
+                    articleTitle = fallbackTitle ?: existingDoc?.title,
+                    docId = placeholderDoc?.id,
+                    isOriginalLayout = false
+                )
+                ShareProcessOutcome.PermanentError(errMsg)
+            }
         }
     }
 
@@ -815,14 +1220,15 @@ class DocumentProcessor(private val context: Context) {
         subject: String? = null,
         notificationId: Int = nextNotificationId(),
         remoteFolderOverride: String? = null,
-        triggerSync: Boolean = true
+        triggerSync: Boolean = true,
+        existingDoc: DocumentEntity? = null
     ) = withContext(Dispatchers.IO) {
         val app = CrossSendApp.instance
         showProgressNotification(notificationId, "CrossSend", context.getString(R.string.proc_progress_reading_article), indeterminate = true)
 
         try {
             val effectiveBaseUrl = baseUrl ?: inferBaseUrlFromHtml(html)
-            val article = app.articleExtractor.extractFromHtml(html, effectiveBaseUrl)
+            val article = app.articleExtractor.extractFromHtml(html, effectiveBaseUrl, allowIframeFollow = false)
 
             val parsedDoc = org.jsoup.Jsoup.parse(html)
             val webVersionSlug = app.articleExtractor.extractTitleFromNewsletterWebLink(parsedDoc)
@@ -879,7 +1285,8 @@ class DocumentProcessor(private val context: Context) {
                 sourceType = "HTML_SHARE",
                 inputSubject = subject,
                 triggerSync = triggerSync,
-                remoteFolderOverride = remoteFolderOverride
+                remoteFolderOverride = remoteFolderOverride,
+                existingDoc = existingDoc
             )
         } catch (e: Exception) {
             if (e is CancellationException) {
@@ -899,7 +1306,8 @@ class DocumentProcessor(private val context: Context) {
         inputSubject: String? = null,
         triggerSync: Boolean = true,
         remoteFolderOverride: String? = null,
-        styling: EpubStylingOptions? = null
+        styling: EpubStylingOptions? = null,
+        existingDoc: DocumentEntity? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val app = CrossSendApp.instance
         try {
@@ -967,6 +1375,7 @@ class DocumentProcessor(private val context: Context) {
                         excerpt = excerpt,
                         renderMode = RenderMode.READER,
                         publishedTimestamp = effectiveDate.time,
+                        existingById = existingDoc,
                         remoteFolderOverride = remoteFolderOverride
                     )
                 }
@@ -1296,6 +1705,7 @@ class DocumentProcessor(private val context: Context) {
         uri: Uri,
         rawFileName: String? = null,
         notificationId: Int = nextNotificationId(),
+        renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
         triggerSync: Boolean = true
     ) = withContext(Dispatchers.IO) {
@@ -1306,10 +1716,26 @@ class DocumentProcessor(private val context: Context) {
 
         showProgressNotification(notificationId, fallbackTitle, context.getString(R.string.proc_progress_converting_pdf), indeterminate = true)
 
+        var stagedPdfFile: File? = null
         try {
-            val extracted = app.pdfExtractor.extractFromUri(uri, fallbackTitle)
-            val coverBitmap = app.pdfExtractor.renderFirstPageAsBitmap(uri)
-            processExtractedPdf(extracted, coverBitmap, resolvedFileName, notificationId, remoteFolderOverride, triggerSync)
+            val tempFile = File.createTempFile("pdf_staged_", ".pdf", context.cacheDir)
+            stagedPdfFile = tempFile
+            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                tempFile.outputStream().use { output ->
+                    copyBounded(input, output, MAX_FILE_COPY_BYTES)
+                }
+            } ?: throw IllegalArgumentException(context.getString(R.string.proc_error_pdf_open))
+            if (copied < 0L) {
+                throw IllegalArgumentException(context.getString(R.string.proc_error_file_too_large))
+            }
+
+            if (renderModeOverride == RenderMode.ORIGINAL_LAYOUT) {
+                processPdfFileAsXtch(tempFile, fallbackTitle, notificationId, remoteFolderOverride, triggerSync)
+            } else {
+                val extracted = app.pdfExtractor.extractFromFile(tempFile, fallbackTitle)
+                val coverBitmap = app.pdfExtractor.renderFirstPageAsBitmap(tempFile)
+                processExtractedPdf(extracted, coverBitmap, resolvedFileName, notificationId, remoteFolderOverride, triggerSync)
+            }
         } catch (e: Exception) {
             if (e is CancellationException) {
                 dismissNotification(notificationId)
@@ -1317,6 +1743,8 @@ class DocumentProcessor(private val context: Context) {
             }
             SafeLogger.e(tag, "PDF processing failed", e)
             showErrorNotification(notificationId, context.getString(R.string.proc_error_pdf, SafeLogger.sanitizeMessage(e.localizedMessage)))
+        } finally {
+            try { stagedPdfFile?.delete() } catch (_: Exception) {}
         }
     }
 
@@ -1324,6 +1752,7 @@ class DocumentProcessor(private val context: Context) {
         file: File,
         rawFileName: String? = null,
         notificationId: Int = nextNotificationId(),
+        renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
         triggerSync: Boolean = true
     ) = withContext(Dispatchers.IO) {
@@ -1335,9 +1764,13 @@ class DocumentProcessor(private val context: Context) {
         showProgressNotification(notificationId, fallbackTitle, context.getString(R.string.proc_progress_converting_pdf), indeterminate = true)
 
         try {
-            val extracted = app.pdfExtractor.extractFromFile(file, fallbackTitle)
-            val coverBitmap = app.pdfExtractor.renderFirstPageAsBitmap(file)
-            processExtractedPdf(extracted, coverBitmap, resolvedFileName, notificationId, remoteFolderOverride, triggerSync)
+            if (renderModeOverride == RenderMode.ORIGINAL_LAYOUT) {
+                processPdfFileAsXtch(file, fallbackTitle, notificationId, remoteFolderOverride, triggerSync)
+            } else {
+                val extracted = app.pdfExtractor.extractFromFile(file, fallbackTitle)
+                val coverBitmap = app.pdfExtractor.renderFirstPageAsBitmap(file)
+                processExtractedPdf(extracted, coverBitmap, resolvedFileName, notificationId, remoteFolderOverride, triggerSync)
+            }
         } catch (e: Exception) {
             if (e is CancellationException) {
                 dismissNotification(notificationId)
@@ -1345,6 +1778,66 @@ class DocumentProcessor(private val context: Context) {
             }
             SafeLogger.e(tag, "PDF processing failed", e)
             showErrorNotification(notificationId, context.getString(R.string.proc_error_pdf, SafeLogger.sanitizeMessage(e.localizedMessage)))
+        }
+    }
+
+    private suspend fun processPdfFileAsXtch(
+        file: File,
+        fallbackTitle: String,
+        notificationId: Int,
+        remoteFolderOverride: String?,
+        triggerSync: Boolean
+    ) {
+        val app = CrossSendApp.instance
+        val (targetW, targetH) = EInkImageOptimizer.getTargetScreenDimensions(context)
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+        val cleanTitle = sanitizeFilename(fallbackTitle)
+        val fileName = "${timestamp}_${cleanTitle}.xtch"
+        val pageCount = app.pdfExtractor.getPageCount(file)
+        val docType = if (pageCount > 20) DocumentType.BOOK else DocumentType.ARTICLE
+        val targetDir = File(app.libraryDir, docType.subfolder).apply { mkdirs() }
+        val targetFile = ensureInsideDirectory(File(targetDir, fileName), targetDir)
+        val tmpFile = ensureInsideDirectory(File(targetDir, "${fileName}.tmp"), targetDir)
+
+        val renderedPages = app.pdfExtractor.renderPdfFileToXtch(
+            file = file,
+            outputFile = tmpFile,
+            title = fallbackTitle,
+            author = null,
+            targetWidth = targetW,
+            targetHeight = targetH
+        )
+        if (renderedPages <= 0) {
+            tmpFile.delete()
+            showErrorNotification(notificationId, context.getString(R.string.proc_error_xtch_failed))
+            return
+        }
+        val remotePath = buildRemoteFilePath(docType, fileName, remoteFolderOverride)
+        app.reconcileMutex.withLock {
+            moveTempFileAtomically(tmpFile, targetFile)
+            val doc = DocumentEntity(
+                title = fallbackTitle,
+                author = null,
+                sourceUrl = null,
+                type = docType,
+                localPath = targetFile.absolutePath,
+                fileName = fileName,
+                remotePath = remotePath,
+                fileSizeBytes = targetFile.length(),
+                syncStatus = SyncStatus.PENDING_UPLOAD,
+                renderMode = RenderMode.ORIGINAL_LAYOUT,
+                excerpt = context.resources.getQuantityString(R.plurals.proc_preview_xtch_summary, renderedPages, renderedPages, targetW, targetH)
+            )
+            app.database.documentDao().insert(doc)
+        }
+        if (triggerSync && (app.wifiManager.isConnected() || app.webDavClient.isReachable())) {
+            showProgressNotification(notificationId, fallbackTitle, context.getString(R.string.proc_progress_transferring), indeterminate = true)
+            val syncRes = app.syncManager.performSync()
+            handleSyncOutcome(notificationId, fallbackTitle, context.getString(R.string.proc_success_pdf_xtch_transferred), syncRes)
+        } else if (triggerSync) {
+            showSuccessNotification(notificationId, fallbackTitle, context.getString(R.string.proc_success_pdf_xtch_saved))
+        } else {
+            dismissNotification(notificationId)
         }
     }
 
@@ -1399,7 +1892,7 @@ class DocumentProcessor(private val context: Context) {
             coverImage?.colorCoverFile?.delete()
         }
 
-        val excerpt = org.jsoup.Jsoup.parse(finalContentHtml).text().take(300).takeIf { it.isNotBlank() }
+        val excerpt = org.jsoup.Jsoup.parse(finalContentHtml.take(8192)).text().take(300).takeIf { it.isNotBlank() }
 
         if (built) {
             val remotePath = buildRemoteFilePath(docType, fileName, remoteFolderOverride)
@@ -1522,26 +2015,51 @@ class DocumentProcessor(private val context: Context) {
                     readTimeoutSeconds = 20
                 )
 
-                val req = okhttp3.Request.Builder().url(srcUrl).get().build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bodyBytes = resp.body?.let { EInkImageOptimizer.readBoundedBytes(it, 50L * 1024 * 1024) }
-                        if (bodyBytes != null && bodyBytes.size > 100) {
-                            val isZip = bodyBytes.size >= 4 && bodyBytes[0] == 0x50.toByte() && bodyBytes[1] == 0x4B.toByte()
-                            val isPdf = bodyBytes.size >= 4 && bodyBytes[0] == 0x25.toByte() && bodyBytes[1] == 0x50.toByte() && bodyBytes[2] == 0x44.toByte()
-
-                            if (isZip || isPdf) {
-                                val ext = if (isPdf) "pdf" else "epub"
-                                val safeDownloadFileName = sanitizeFileNameWithExtension("${cleanTitle}.$ext", ext)
-                                val targetFile = ensureInsideDirectory(File(booksDir, safeDownloadFileName), booksDir)
-                                val tmpFile = ensureInsideDirectory(File(booksDir, "${safeDownloadFileName}.tmp"), booksDir)
-                                tmpFile.writeBytes(bodyBytes)
-                                app.reconcileMutex.withLock {
-                                    moveTempFileAtomically(tmpFile, targetFile)
+                val req = okhttp3.Request.Builder()
+                    .url(srcUrl)
+                    .header("User-Agent", EInkImageOptimizer.DEFAULT_BROWSER_USER_AGENT)
+                    .header("Accept-Language", EInkImageOptimizer.DEFAULT_ACCEPT_LANGUAGE)
+                    .get()
+                    .build()
+                val tmpFile = ensureInsideDirectory(File(booksDir, "${sanitizeFileNameWithExtension("${cleanTitle}.acsm_dl", "tmp")}"), booksDir)
+                try {
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body
+                            val copiedBytes = if (body != null) {
+                                tmpFile.outputStream().use { out ->
+                                    body.byteStream().use { input ->
+                                        copyBounded(input, out, 50L * 1024 * 1024)
+                                    }
                                 }
-                                downloadedFile = targetFile
+                            } else {
+                                -1L
+                            }
+                            if (copiedBytes > 100L) {
+                                val header = ByteArray(4)
+                                val headerRead = tmpFile.inputStream().use { it.read(header) }
+                                val isZip = headerRead >= 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+                                val isPdf = headerRead >= 4 &&
+                                    header[0] == 0x25.toByte() &&
+                                    header[1] == 0x50.toByte() &&
+                                    header[2] == 0x44.toByte() &&
+                                    header[3] == 0x46.toByte()
+
+                                if (isZip || isPdf) {
+                                    val ext = if (isPdf) "pdf" else "epub"
+                                    val safeDownloadFileName = sanitizeFileNameWithExtension("${cleanTitle}.$ext", ext)
+                                    val targetFile = ensureInsideDirectory(File(booksDir, safeDownloadFileName), booksDir)
+                                    app.reconcileMutex.withLock {
+                                        moveTempFileAtomically(tmpFile, targetFile)
+                                    }
+                                    downloadedFile = targetFile
+                                }
                             }
                         }
+                    }
+                } finally {
+                    if (tmpFile.exists() && tmpFile != downloadedFile) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
                     }
                 }
             } catch (e: Exception) {
@@ -1599,6 +2117,7 @@ class DocumentProcessor(private val context: Context) {
         staged: StagedShareFile,
         mimeType: String,
         notificationId: Int = nextNotificationId(),
+        renderModeOverride: RenderMode? = null,
         remoteFolderOverride: String? = null,
         triggerSync: Boolean = true
     ) = withContext(Dispatchers.IO) {
@@ -1608,7 +2127,14 @@ class DocumentProcessor(private val context: Context) {
 
         val isPdf = fileName.endsWith(".pdf", true) || mimeType.contains("pdf", ignoreCase = true)
         if (isPdf) {
-            processPdfFile(staged.file, fileName, notificationId, remoteFolderOverride = remoteFolderOverride, triggerSync = triggerSync)
+            processPdfFile(
+                staged.file,
+                fileName,
+                notificationId,
+                renderModeOverride = renderModeOverride,
+                remoteFolderOverride = remoteFolderOverride,
+                triggerSync = triggerSync
+            )
             return@withContext
         }
 
@@ -1651,20 +2177,31 @@ class DocumentProcessor(private val context: Context) {
         }
 
         val docType = when {
-            isEpub -> DocumentType.BOOK
+            isEpub -> {
+                if (!hasZipMagicBytes(staged.file)) {
+                    showErrorNotification(notificationId, context.getString(R.string.proc_error_unsupported_format, fileName))
+                    return@withContext
+                }
+                DocumentType.BOOK
+            }
             isText -> DocumentType.TEXT
             else -> {
                 showErrorNotification(notificationId, context.getString(R.string.proc_error_unsupported_format, fileName))
                 return@withContext
             }
         }
+        val normalizedFileName = when {
+            isEpub -> sanitizeFileNameWithExtension(fileName, "epub")
+            fileName.endsWith(".md", ignoreCase = true) -> sanitizeFileNameWithExtension(fileName, "md")
+            else -> sanitizeFileNameWithExtension(fileName, "txt")
+        }
 
-        showProgressNotification(notificationId, fileName, context.getString(R.string.proc_progress_copying_file), indeterminate = true)
+        showProgressNotification(notificationId, normalizedFileName, context.getString(R.string.proc_progress_copying_file), indeterminate = true)
 
         try {
             val targetDir = File(app.libraryDir, docType.subfolder).apply { mkdirs() }
-            val targetFile = ensureInsideDirectory(File(targetDir, fileName), targetDir)
-            val tmpFile = ensureInsideDirectory(File(targetDir, "${fileName}.tmp"), targetDir)
+            val targetFile = ensureInsideDirectory(File(targetDir, normalizedFileName), targetDir)
+            val tmpFile = ensureInsideDirectory(File(targetDir, "${normalizedFileName}.tmp"), targetDir)
 
             val copiedBytes = try {
                 staged.file.inputStream().use { input ->
@@ -1680,18 +2217,23 @@ class DocumentProcessor(private val context: Context) {
                 tmpFile.delete()
                 throw IllegalArgumentException(context.getString(R.string.proc_error_file_too_large))
             }
+            if (isEpub && !hasZipMagicBytes(tmpFile)) {
+                tmpFile.delete()
+                showErrorNotification(notificationId, context.getString(R.string.proc_error_unsupported_format, fileName))
+                return@withContext
+            }
 
-            val remotePath = buildRemoteFilePath(docType, fileName, remoteFolderOverride)
+            val remotePath = buildRemoteFilePath(docType, normalizedFileName, remoteFolderOverride)
 
             app.reconcileMutex.withLock {
                 moveTempFileAtomically(tmpFile, targetFile)
                 val doc = DocumentEntity(
-                    title = fileName.substringBeforeLast('.'),
+                    title = normalizedFileName.substringBeforeLast('.'),
                     author = null,
                     sourceUrl = null,
                     type = docType,
                     localPath = targetFile.absolutePath,
-                    fileName = fileName,
+                    fileName = normalizedFileName,
                     remotePath = remotePath,
                     fileSizeBytes = targetFile.length(),
                     syncStatus = SyncStatus.PENDING_UPLOAD
@@ -1701,9 +2243,9 @@ class DocumentProcessor(private val context: Context) {
 
             if (triggerSync && (app.wifiManager.isConnected() || app.webDavClient.isReachable())) {
                 val syncRes = app.syncManager.performSync()
-                handleSyncOutcome(notificationId, fileName, context.getString(R.string.proc_success_transferred), syncRes)
+                handleSyncOutcome(notificationId, normalizedFileName, context.getString(R.string.proc_success_transferred), syncRes)
             } else if (triggerSync) {
-                showSuccessNotification(notificationId, fileName, context.getString(R.string.proc_success_saved_in, remotePath))
+                showSuccessNotification(notificationId, normalizedFileName, context.getString(R.string.proc_success_saved_in, remotePath))
             } else {
                 dismissNotification(notificationId)
             }
@@ -1726,9 +2268,12 @@ class DocumentProcessor(private val context: Context) {
     ): DocumentEntity? = withContext(Dispatchers.IO) {
         try {
             showProgressNotification(notificationId, "Sleepscreen", context.getString(R.string.proc_progress_optimizing_sleepscreen), indeterminate = true)
-            val bytes = file.inputStream().use { readBoundedBytes(it, MAX_SLEEP_IMAGE_BYTES) }
-                ?: throw IllegalArgumentException(context.getString(R.string.proc_error_image_too_large))
-            processSleepScreenBytes(bytes, rawFileName, notificationId, remoteFolderOverride, triggerSync)
+            if (file.length() > MAX_SLEEP_IMAGE_BYTES) {
+                throw IllegalArgumentException(context.getString(R.string.proc_error_image_too_large))
+            }
+            val bmpBytes = imageOptimizer.optimizeSleepImage(file)
+                ?: throw IllegalStateException(context.getString(R.string.proc_error_bmp_convert))
+            saveAndSyncSleepScreenBmp(bmpBytes, rawFileName, notificationId, remoteFolderOverride, triggerSync)
         } catch (e: Exception) {
             if (e is CancellationException) {
                 dismissNotification(notificationId)
@@ -1740,16 +2285,14 @@ class DocumentProcessor(private val context: Context) {
         }
     }
 
-    private suspend fun processSleepScreenBytes(
-        bytes: ByteArray,
+    private suspend fun saveAndSyncSleepScreenBmp(
+        bmpBytes: ByteArray,
         rawFileName: String,
         notificationId: Int,
         remoteFolderOverride: String? = null,
         triggerSync: Boolean = true
     ): DocumentEntity {
         val app = CrossSendApp.instance
-        val bmpBytes = imageOptimizer.optimizeSleepImage(bytes)
-            ?: throw IllegalStateException(context.getString(R.string.proc_error_bmp_convert))
 
         val baseName = sanitizeFilename(rawFileName.substringBeforeLast('.'))
         val finalFileName = "${baseName}.bmp"
@@ -1782,6 +2325,7 @@ class DocumentProcessor(private val context: Context) {
             showProgressNotification(notificationId, baseName, context.getString(R.string.proc_progress_transferring), indeterminate = true)
             val syncRes = app.syncManager.performSync()
             handleSyncOutcome(notificationId, baseName, context.getString(R.string.proc_success_sleepscreen_transferred), syncRes)
+            return app.database.documentDao().getById(doc.id) ?: doc
         } else if (triggerSync) {
             showSuccessNotification(notificationId, baseName, context.getString(R.string.proc_success_sleepscreen_saved))
         } else {
@@ -1860,13 +2404,18 @@ class DocumentProcessor(private val context: Context) {
                 return@withContext
             }
         }
+        val normalizedFileName = when {
+            isEpub -> sanitizeFileNameWithExtension(fileName, "epub")
+            fileName.endsWith(".md", ignoreCase = true) -> sanitizeFileNameWithExtension(fileName, "md")
+            else -> sanitizeFileNameWithExtension(fileName, "txt")
+        }
 
-        showProgressNotification(notificationId, fileName, context.getString(R.string.proc_progress_copying_file), indeterminate = true)
+        showProgressNotification(notificationId, normalizedFileName, context.getString(R.string.proc_progress_copying_file), indeterminate = true)
 
         try {
             val targetDir = File(app.libraryDir, docType.subfolder).apply { mkdirs() }
-            val targetFile = ensureInsideDirectory(File(targetDir, fileName), targetDir)
-            val tmpFile = ensureInsideDirectory(File(targetDir, "${fileName}.tmp"), targetDir)
+            val targetFile = ensureInsideDirectory(File(targetDir, normalizedFileName), targetDir)
+            val tmpFile = ensureInsideDirectory(File(targetDir, "${normalizedFileName}.tmp"), targetDir)
 
             val inputStream = context.contentResolver.openInputStream(uri)
                 ?: throw IllegalArgumentException(context.getString(R.string.proc_error_file_read))
@@ -1884,18 +2433,23 @@ class DocumentProcessor(private val context: Context) {
                 tmpFile.delete()
                 throw IllegalArgumentException(context.getString(R.string.proc_error_file_too_large))
             }
+            if (isEpub && !hasZipMagicBytes(tmpFile)) {
+                tmpFile.delete()
+                showErrorNotification(notificationId, context.getString(R.string.proc_error_unsupported_format, fileName))
+                return@withContext
+            }
 
-            val remotePath = buildRemoteFilePath(docType, fileName, remoteFolderOverride)
+            val remotePath = buildRemoteFilePath(docType, normalizedFileName, remoteFolderOverride)
 
             app.reconcileMutex.withLock {
                 moveTempFileAtomically(tmpFile, targetFile)
                 val doc = DocumentEntity(
-                    title = fileName.substringBeforeLast('.'),
+                    title = normalizedFileName.substringBeforeLast('.'),
                     author = null,
                     sourceUrl = null,
                     type = docType,
                     localPath = targetFile.absolutePath,
-                    fileName = fileName,
+                    fileName = normalizedFileName,
                     remotePath = remotePath,
                     fileSizeBytes = targetFile.length(),
                     syncStatus = SyncStatus.PENDING_UPLOAD
@@ -1905,9 +2459,9 @@ class DocumentProcessor(private val context: Context) {
 
             if (triggerSync && (app.wifiManager.isConnected() || app.webDavClient.isReachable())) {
                 val syncRes = app.syncManager.performSync()
-                handleSyncOutcome(notificationId, fileName, context.getString(R.string.proc_success_transferred), syncRes)
+                handleSyncOutcome(notificationId, normalizedFileName, context.getString(R.string.proc_success_transferred), syncRes)
             } else if (triggerSync) {
-                showSuccessNotification(notificationId, fileName, context.getString(R.string.proc_success_saved_in, remotePath))
+                showSuccessNotification(notificationId, normalizedFileName, context.getString(R.string.proc_success_saved_in, remotePath))
             } else {
                 dismissNotification(notificationId)
             }
@@ -1922,8 +2476,8 @@ class DocumentProcessor(private val context: Context) {
     }
 
     /**
-     * Converts any picked image URI into an uncompressed 24-bit BMP at the target device's
-     * hardware resolution (480x800 for X4, 528x792 for X3), saves as DocumentType.SLEEP,
+     * Converts any picked image URI into a 1-bit E-Ink BMP at the target device's
+     * hardware resolution (e.g. 480x800 for X4, 528x792 for X3), saves as DocumentType.SLEEP,
      * and triggers device sync.
      */
     suspend fun processSleepScreenUri(
@@ -1940,13 +2494,31 @@ class DocumentProcessor(private val context: Context) {
         val app = CrossSendApp.instance
         try {
             showProgressNotification(notificationId, "Sleepscreen", context.getString(R.string.proc_progress_optimizing_sleepscreen), indeterminate = true)
-            val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw IllegalArgumentException(context.getString(R.string.proc_error_image_read))
-            val bytes = inputStream.use { readBoundedBytes(it, MAX_SLEEP_IMAGE_BYTES) }
-                ?: throw IllegalArgumentException(context.getString(R.string.proc_error_image_too_large))
+            val declaredLength = try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            } catch (_: Exception) {
+                -1L
+            }
+            if (declaredLength > MAX_SLEEP_IMAGE_BYTES) {
+                throw IllegalArgumentException(context.getString(R.string.proc_error_image_too_large))
+            }
+            var streamOpened = false
+            val bmpBytes = imageOptimizer.optimizeSleepImage(
+                openStream = {
+                    val stream = context.contentResolver.openInputStream(uri)
+                    if (stream != null) streamOpened = true
+                    stream
+                }
+            )
+            if (!streamOpened) {
+                throw IllegalArgumentException(context.getString(R.string.proc_error_image_read))
+            }
+            if (bmpBytes == null) {
+                throw IllegalStateException(context.getString(R.string.proc_error_bmp_convert))
+            }
 
             val rawFileName = getFileNameFromUri(uri) ?: "sleep_${System.currentTimeMillis()}"
-            processSleepScreenBytes(bytes, rawFileName, notificationId, remoteFolderOverride, triggerSync)
+            saveAndSyncSleepScreenBmp(bmpBytes, rawFileName, notificationId, remoteFolderOverride, triggerSync)
         } catch (e: Exception) {
             if (e is CancellationException) {
                 dismissNotification(notificationId)
@@ -2087,25 +2659,78 @@ class DocumentProcessor(private val context: Context) {
         }
     }
 
+    private fun buildOpenAppPendingIntent(requestCode: Int): PendingIntent {
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildOpenInBrowserPendingIntent(
+        requestCode: Int,
+        url: String,
+        title: String?,
+        docId: Long?,
+        isOriginalLayout: Boolean
+    ): PendingIntent {
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_WEBVIEW_URL, url)
+            putExtra(MainActivity.EXTRA_WEBVIEW_TITLE, title ?: context.getString(R.string.proc_default_web_article_title))
+            putExtra(MainActivity.EXTRA_INTERNAL_TOKEN, CrossSendApp.INTERNAL_NOTIFICATION_TOKEN)
+            if (docId != null && docId > 0L) {
+                putExtra(MainActivity.EXTRA_DOC_ID, docId)
+            }
+            putExtra(MainActivity.EXTRA_IS_ORIGINAL_LAYOUT, isOriginalLayout)
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     fun showProgressNotification(
         notificationId: Int,
         title: String,
         message: String,
         max: Int = 0,
         progress: Int = 0,
-        indeterminate: Boolean = true
+        indeterminate: Boolean = true,
+        sourceUrl: String? = null,
+        docId: Long? = null,
+        isOriginalLayout: Boolean = false
     ) {
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
             .setContentText(message)
             .setProgress(max, progress, indeterminate)
+            .setContentIntent(buildOpenAppPendingIntent(notificationId))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setVibrate(null)
             .setSound(null)
+
+        if (!sourceUrl.isNullOrBlank() && EInkImageOptimizer.isSafeHttpsExternalUrl(sourceUrl)) {
+            val browserPi = buildOpenInBrowserPendingIntent(
+                requestCode = notificationId + 100_000,
+                url = sourceUrl,
+                title = title,
+                docId = docId,
+                isOriginalLayout = isOriginalLayout
+            )
+            builder.addAction(0, context.getString(R.string.proc_action_open_browser), browserPi)
+        }
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
@@ -2123,13 +2748,7 @@ class DocumentProcessor(private val context: Context) {
     }
 
     fun showSuccessNotification(notificationId: Int, title: String, subtitle: String) {
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context, notificationId, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pendingIntent = buildOpenAppPendingIntent(notificationId)
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
@@ -2141,6 +2760,7 @@ class DocumentProcessor(private val context: Context) {
             .setProgress(0, 0, false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setVibrate(null)
             .setSound(null)
 
@@ -2151,20 +2771,43 @@ class DocumentProcessor(private val context: Context) {
         }
     }
 
-    fun showErrorNotification(notificationId: Int, error: String) {
+    fun showErrorNotification(
+        notificationId: Int,
+        error: String,
+        sourceUrl: String? = null,
+        articleTitle: String? = null,
+        docId: Long? = null,
+        isOriginalLayout: Boolean = false
+    ) {
         val safeError = SafeLogger.sanitizeMessage(error)
+        try {
+            CrossSendApp.instance.reportShareError(safeError)
+        } catch (_: Exception) {}
         val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(context.getString(R.string.proc_notification_alert_title))
             .setContentText(safeError)
             .setStyle(NotificationCompat.BigTextStyle().bigText(safeError))
+            .setContentIntent(buildOpenAppPendingIntent(notificationId))
             .setAutoCancel(true)
             .setOngoing(false)
             .setProgress(0, 0, false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setVibrate(null)
             .setSound(null)
+
+        if (!sourceUrl.isNullOrBlank() && EInkImageOptimizer.isSafeHttpsExternalUrl(sourceUrl)) {
+            val browserPi = buildOpenInBrowserPendingIntent(
+                requestCode = notificationId + 100_000,
+                url = sourceUrl,
+                title = articleTitle,
+                docId = docId,
+                isOriginalLayout = isOriginalLayout
+            )
+            builder.addAction(0, context.getString(R.string.proc_action_open_browser), browserPi)
+        }
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
@@ -2173,31 +2816,35 @@ class DocumentProcessor(private val context: Context) {
         }
     }
 
-    fun showPaywallLoginNotification(notificationId: Int, url: String, articleTitle: String?) {
+    fun showPaywallLoginNotification(
+        notificationId: Int,
+        url: String,
+        articleTitle: String?,
+        docId: Long? = null
+    ) {
         val titleText = articleTitle ?: context.getString(R.string.proc_default_web_article_title)
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(MainActivity.EXTRA_WEBVIEW_URL, url)
-            putExtra(MainActivity.EXTRA_WEBVIEW_TITLE, titleText)
-            putExtra("extra_internal_token", com.crosssend.app.CrossSendApp.INTERNAL_NOTIFICATION_TOKEN)
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context, notificationId, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = buildOpenInBrowserPendingIntent(
+            requestCode = notificationId,
+            url = url,
+            title = titleText,
+            docId = docId,
+            isOriginalLayout = false
         )
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ACTION_REQUIRED_ID)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(context.getString(R.string.proc_login_required_title, titleText))
             .setContentText(context.getString(R.string.proc_login_required_text))
             .setStyle(NotificationCompat.BigTextStyle().bigText(context.getString(R.string.proc_login_required_big_text)))
             .setContentIntent(pendingIntent)
+            .addAction(0, context.getString(R.string.proc_action_open_browser), pendingIntent)
             .setAutoCancel(true)
             .setOngoing(false)
             .setProgress(0, 0, false)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setVibrate(null)
-            .setSound(null)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
@@ -2237,6 +2884,15 @@ class DocumentProcessor(private val context: Context) {
             setSound(null, null)
         }
         manager.createNotificationChannel(alertChannel)
+
+        val actionRequiredChannel = NotificationChannel(
+            CHANNEL_ACTION_REQUIRED_ID,
+            context.getString(R.string.proc_channel_action_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = context.getString(R.string.proc_channel_action_desc)
+        }
+        manager.createNotificationChannel(actionRequiredChannel)
     }
 
     fun extractTimestampFromUrl(url: String?): Date? {
@@ -2266,14 +2922,22 @@ class DocumentProcessor(private val context: Context) {
     private fun getFileNameFromUri(uri: Uri): String? {
         var result: String? = null
         if (uri.scheme == "content") {
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex != -1) {
-                        result = cursor.getString(nameIndex)
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIndex != -1) {
+                            result = cursor.getString(nameIndex)
+                        }
                     }
                 }
-            }
+            } catch (_: Exception) {}
         }
         if (result == null) {
             result = uri.path?.substringAfterLast('/')
@@ -2294,22 +2958,31 @@ class DocumentProcessor(private val context: Context) {
         return matches.size >= 3
     }
 
-    private fun inferBaseUrlFromHtml(html: String): String {
+    internal fun inferBaseUrlFromHtml(html: String): String {
         val canonicalMatch = "<link[^>]+rel=[\"']canonical[\"'][^>]+href=[\"']([^\"']+)[\"']".toRegex(RegexOption.IGNORE_CASE).find(html)
             ?: "<link[^>]+href=[\"']([^\"']+)[\"'][^>]+rel=[\"']canonical[\"']".toRegex(RegexOption.IGNORE_CASE).find(html)
-        if (canonicalMatch != null) return canonicalMatch.groupValues[1]
+        if (canonicalMatch != null) {
+            val candidate = canonicalMatch.groupValues[1].trim()
+            if (EInkImageOptimizer.isSafeHttpsExternalUrl(candidate)) return candidate
+        }
 
         val ogUrlMatch = "<meta[^>]+property=[\"']og:url[\"'][^>]+content=[\"']([^\"']+)[\"']".toRegex(RegexOption.IGNORE_CASE).find(html)
             ?: "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:url[\"']".toRegex(RegexOption.IGNORE_CASE).find(html)
-        if (ogUrlMatch != null) return ogUrlMatch.groupValues[1]
+        if (ogUrlMatch != null) {
+            val candidate = ogUrlMatch.groupValues[1].trim()
+            if (EInkImageOptimizer.isSafeHttpsExternalUrl(candidate)) return candidate
+        }
 
         // Find common absolute links
-        val urlRegex = "https?://([a-zA-Z0-9.-]+\\.[a-zA-Z]{2,6})".toRegex()
+        val urlRegex = "https://([a-zA-Z0-9.-]+\\.[a-zA-Z]{2,6})".toRegex()
         val hosts = urlRegex.findAll(html.take(20000)).map { it.groupValues[1] }
             .filter { !it.contains("google") && !it.contains("schema.org") && !it.contains("w3.org") }
             .toList()
         val topHost = hosts.groupBy { it }.maxByOrNull { it.value.size }?.key
-        if (topHost != null) return "https://$topHost"
+        if (topHost != null) {
+            val candidate = "https://$topHost"
+            if (EInkImageOptimizer.isSafeHttpsExternalUrl(candidate)) return candidate
+        }
 
         return "https://crosssend.local"
     }
@@ -2346,6 +3019,12 @@ class DocumentProcessor(private val context: Context) {
         inlineUrls: List<String>
     ): Pair<OptimizedImage?, List<OptimizedImage>> = coroutineScope {
         val settings = currentSettings()
+        val prefs = context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+        val profile = EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString(
+            prefs.getString("device_model", "X4")
+        )
+        val maxInlineDim = minOf(settings.imageMaxDim, profile.screenWidth)
+        val maxCoverDim = minOf(settings.imageMaxDim, 360)
         val semaphore = Semaphore(3)
         val coverDeferred = coverUrl?.let { url ->
             async {
@@ -2354,7 +3033,7 @@ class DocumentProcessor(private val context: Context) {
                         url,
                         0,
                         isCover = true,
-                        maxDimOverride = settings.imageMaxDim,
+                        maxDimOverride = maxCoverDim,
                         jpegQualityOverride = settings.imageJpegQuality
                     )
                 }
@@ -2367,7 +3046,7 @@ class DocumentProcessor(private val context: Context) {
                         imgUrl,
                         index + 1,
                         isCover = false,
-                        maxDimOverride = settings.imageMaxDim,
+                        maxDimOverride = maxInlineDim,
                         jpegQualityOverride = settings.imageJpegQuality
                     )
                 }

@@ -1,8 +1,13 @@
 package com.crosssend.app.ui.components
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.RssFeed
@@ -39,6 +45,7 @@ import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -46,6 +53,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,12 +63,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.crosssend.app.R
 import com.crosssend.app.network.WifiConnectionState
 import com.crosssend.app.ui.theme.LocalStatusColors
+import com.crosssend.app.util.extractClipboardWebUrl
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -76,15 +92,37 @@ fun CrossSendBottomToolbar(
     onPickFile: () -> Unit,
     onAddNote: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddClipboardUrl: ((String) -> Unit)? = null,
     onPickSleepScreenClick: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     val isConnected = connectionState is WifiConnectionState.ConnectedToCrossPointAp ||
             connectionState is WifiConnectionState.ConnectedOnLocalNetwork
     val isSearchingOrConnecting = connectionState is WifiConnectionState.ConnectingToAp ||
             connectionState is WifiConnectionState.SearchingOnLan
     val isBusy = isSyncing || isSearchingOrConnecting
 
-    var showActionSheet by remember { mutableStateOf(false) }
+    var showActionSheet by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var clipboardHasClassifiedUrl by remember { mutableStateOf(false) }
+    LaunchedEffect(showActionSheet) {
+        if (!showActionSheet) {
+            clipboardHasClassifiedUrl = false
+        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            // Inspect clip description metadata only (no primaryClip read, no system paste toast)
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val desc = clipboard?.primaryClipDescription
+            val urlScore = if (desc != null &&
+                desc.classificationStatus == android.content.ClipDescription.CLASSIFICATION_COMPLETE
+            ) {
+                desc.getConfidenceScore(android.view.textclassifier.TextClassifier.TYPE_URL)
+            } else {
+                0f
+            }
+            clipboardHasClassifiedUrl = urlScore >= 0.5f
+        } else {
+            clipboardHasClassifiedUrl = false
+        }
+    }
     val statusColors = LocalStatusColors.current
 
     val fabBgColor by animateColorAsState(
@@ -109,6 +147,14 @@ fun CrossSendBottomToolbar(
         label = "fabContent"
     )
 
+    val fabInteractionSource = remember { MutableInteractionSource() }
+    val isFabPressed by fabInteractionSource.collectIsPressedAsState()
+    val fabCorner by animateDpAsState(
+        targetValue = if (isFabPressed) 12.dp else 18.dp,
+        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "fabCorner"
+    )
+
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -117,14 +163,17 @@ fun CrossSendBottomToolbar(
         // Left Element: M3 Expressive Horizontal Floating Toolbar
         HorizontalFloatingToolbar(
             expanded = true,
-            modifier = Modifier.height(60.dp),
+            modifier = Modifier.height(FloatingToolbarDefaults.ContainerSize),
+            expandedShadowElevation = 6.dp,
+            collapsedShadowElevation = 3.dp,
             colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
                 toolbarContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
             )
         ) {
-            // 1. + (Inhalte hinzufügen)
+            // 1. Add content (+)
             IconButton(
                 onClick = { showActionSheet = true },
+                shapes = IconButtonDefaults.shapes(),
                 modifier = Modifier.size(48.dp)
             ) {
                 Icon(
@@ -137,6 +186,7 @@ fun CrossSendBottomToolbar(
             // 2. RSS-Feeds
             IconButton(
                 onClick = onSelectFeeds,
+                shapes = IconButtonDefaults.shapes(),
                 modifier = Modifier.size(48.dp)
             ) {
                 Icon(
@@ -146,15 +196,27 @@ fun CrossSendBottomToolbar(
                 )
             }
 
-            // 3. Einstellungen & CrossPoint-Gerät (Zahnrad)
+            // 3. App Settings (Gear with connected dot indicator)
+            val connectedStateDesc = stringResource(R.string.main_a11y_connected_dot)
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier.size(48.dp)
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier
+                    .size(48.dp)
+                    .then(
+                        if (isConnected) {
+                            Modifier.semantics {
+                                stateDescription = connectedStateDesc
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Outlined.Settings,
-                        contentDescription = stringResource(R.string.toolbar_device_settings),
+                        contentDescription = stringResource(R.string.toolbar_app_settings),
                         tint = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     )
                     if (isConnected) {
@@ -171,6 +233,11 @@ fun CrossSendBottomToolbar(
         }
 
         // Right Element: Material 3 Expressive FAB
+        val busyFabDescription = when {
+            isSyncing -> stringResource(R.string.worker_sync_title)
+            isSearchingOrConnecting -> stringResource(R.string.sync_status_checking_connection)
+            else -> null
+        }
         FloatingActionButton(
             onClick = {
                 when {
@@ -180,11 +247,32 @@ fun CrossSendBottomToolbar(
                     else -> onConnect()
                 }
             },
-            modifier = Modifier.size(60.dp),
-            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .size(60.dp)
+                .then(
+                    if (busyFabDescription != null) {
+                        Modifier.clearAndSetSemantics {
+                            contentDescription = busyFabDescription
+                            role = androidx.compose.ui.semantics.Role.Button
+                        }
+                    } else if (isConnected && pendingUploadCount > 0) {
+                        val pendingCd = stringResource(R.string.toolbar_sync_pending, pendingUploadCount)
+                        Modifier.clearAndSetSemantics {
+                            contentDescription = pendingCd
+                            role = androidx.compose.ui.semantics.Role.Button
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
+            shape = RoundedCornerShape(fabCorner),
+            interactionSource = fabInteractionSource,
             containerColor = fabBgColor,
             contentColor = fabContentColor,
-            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 6.dp)
+            elevation = FloatingActionButtonDefaults.elevation(
+                defaultElevation = 6.dp,
+                pressedElevation = 8.dp
+            )
         ) {
             if (isSyncing) {
                 CircularWavyProgressIndicator(
@@ -201,13 +289,16 @@ fun CrossSendBottomToolbar(
                 BadgedBox(
                     badge = {
                         Badge {
-                            Text("$pendingUploadCount")
+                            Text(
+                                text = "$pendingUploadCount",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+                            )
                         }
                     }
                 ) {
                     Icon(
                         imageVector = Icons.Default.Sync,
-                        contentDescription = stringResource(R.string.toolbar_sync_pending, pendingUploadCount),
+                        contentDescription = null,
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -252,6 +343,36 @@ fun CrossSendBottomToolbar(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(bottom = 12.dp, start = 4.dp)
                 )
+
+                if (onAddClipboardUrl != null) {
+                    val pasteSubtitle = if (clipboardHasClassifiedUrl) {
+                        stringResource(R.string.toolbar_action_paste_url_detected)
+                    } else {
+                        stringResource(R.string.toolbar_action_paste_url_desc)
+                    }
+                    ActionSheetItem(
+                        title = stringResource(R.string.toolbar_action_paste_url),
+                        subtitle = pasteSubtitle,
+                        icon = Icons.Default.ContentPaste,
+                        iconContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clipText = clipboard?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)
+                                ?.coerceToText(context)
+                                ?.toString()
+                            val extracted = extractClipboardWebUrl(clipText)
+                            showActionSheet = false
+                            if (extracted != null) {
+                                onAddClipboardUrl(extracted.first)
+                            } else {
+                                onAddUrl()
+                            }
+                        }
+                    )
+                }
 
                 ActionSheetItem(
                     title = stringResource(R.string.toolbar_action_import_file),
@@ -314,10 +435,11 @@ private fun ActionSheetItem(
     icon: ImageVector,
     iconContainerColor: Color,
     iconTint: Color,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)

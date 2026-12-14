@@ -33,6 +33,11 @@ data class RssItem(
     val readingTimeMinutes: Int = 1
 )
 
+sealed interface RssFetchResult {
+    data class NotModified(val etag: String?, val lastModified: String?) : RssFetchResult
+    data class Updated(val feed: RssFeed, val etag: String?, val lastModified: String?) : RssFetchResult
+}
+
 class RssFeedParser {
 
     companion object {
@@ -114,7 +119,18 @@ class RssFeedParser {
             path.contains("/beacon.")
     }
 
-    suspend fun fetchFeed(feedUrl: String): RssFeed = withContext(Dispatchers.IO) {
+    suspend fun fetchFeed(feedUrl: String): RssFeed {
+        return when (val res = fetchFeedConditional(feedUrl, etag = null, lastModified = null)) {
+            is RssFetchResult.Updated -> res.feed
+            is RssFetchResult.NotModified -> throw IllegalStateException("Unexpected HTTP 304 without conditional headers")
+        }
+    }
+
+    suspend fun fetchFeedConditional(
+        feedUrl: String,
+        etag: String? = null,
+        lastModified: String? = null
+    ): RssFetchResult = withContext(Dispatchers.IO) {
         val targetFeedUrl = UrlSanitizer.stripTrackingParams(feedUrl)
         require(EInkImageOptimizer.isSafeHttpsExternalUrl(targetFeedUrl)) {
             try {
@@ -123,13 +139,26 @@ class RssFeedParser {
                 "Invalid or internal feed URL blocked."
             }
         }
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(targetFeedUrl)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 CrossSend/1.0")
-            .build()
+            .header("User-Agent", com.crosssend.app.converter.WebPageXtchRenderer.MOBILE_USER_AGENT_PUBLIC)
+        if (!etag.isNullOrBlank()) {
+            requestBuilder.header("If-None-Match", etag)
+        }
+        if (!lastModified.isNullOrBlank()) {
+            requestBuilder.header("If-Modified-Since", lastModified)
+        }
 
         val client = EInkImageOptimizer.getSafeInternetClient(connectTimeoutSeconds = 15, readTimeoutSeconds = 20)
-        val xml = client.newCall(request).execute().use { response ->
+        var newEtag: String? = null
+        var newLastModified: String? = null
+        val xml = client.newCall(requestBuilder.build()).execute().use { response ->
+            if (response.code == 304) {
+                return@withContext RssFetchResult.NotModified(
+                    etag = response.header("ETag") ?: etag,
+                    lastModified = response.header("Last-Modified") ?: lastModified
+                )
+            }
             if (!response.isSuccessful) {
                 val msg = try {
                     com.crosssend.app.CrossSendApp.instance.getString(com.crosssend.app.R.string.feeds_error_http, response.code)
@@ -138,6 +167,8 @@ class RssFeedParser {
                 }
                 throw IllegalStateException(msg)
             }
+            newEtag = response.header("ETag")
+            newLastModified = response.header("Last-Modified")
 
             val responseBody = response.body ?: throw IllegalStateException(
                 try {
@@ -148,20 +179,25 @@ class RssFeedParser {
             )
             EInkImageOptimizer.readBoundedString(responseBody, 10L * 1024 * 1024)
         }
-        parseFeedXml(xml, targetFeedUrl)
+        RssFetchResult.Updated(
+            feed = parseFeedXml(xml, targetFeedUrl),
+            etag = newEtag,
+            lastModified = newLastModified
+        )
     }
 
     private fun sanitizeFeedDocument(doc: org.jsoup.nodes.Document): String {
         doc.select(
             "script, style, iframe, form, button, input, select, textarea, nav, footer, aside, " +
-                "noscript, object, embed, svg, math, video, audio, source, track, canvas, map, area, applet, base, meta, link"
+                "noscript, object, embed, svg, math, foreignObject, template, title, xmp, " +
+                "plaintext, noembed, noframes, video, audio, source, track, canvas, map, area, applet, base, meta, link"
         ).remove()
 
         for (el in doc.body().getAllElements().toList()) {
             if (el == doc.body() || el.parent() == null) continue
             val tag = el.tagName().lowercase(Locale.ROOT)
             if (tag == "img") {
-                val rawSrc = el.attr("src").trim()
+                val rawSrc = EInkImageOptimizer.sanitizeHtmlUriValue(el.attr("src"))
                 if (!EInkImageOptimizer.isSafeHtmlUri(rawSrc, allowRelative = false) || isTrackingPixel(rawSrc, el)) {
                     el.remove()
                     continue
@@ -187,7 +223,7 @@ class RssFeedParser {
             for (attr in el.attributes().asList()) {
                 val key = attr.key.lowercase(Locale.ROOT)
                 if (tag == "a" && key == "href" && EInkImageOptimizer.isSafeHtmlUri(attr.value, allowRelative = true)) {
-                    cleanHref = UrlSanitizer.stripTrackingParams(attr.value.trim())
+                    cleanHref = UrlSanitizer.stripTrackingParams(EInkImageOptimizer.sanitizeHtmlUriValue(attr.value))
                 }
                 el.removeAttr(attr.key)
             }
@@ -247,9 +283,12 @@ class RssFeedParser {
         } catch (_: Throwable) {
             "Untitled Article"
         }
+        val maxItemsPerFeed = 200
         for (itemEl in doc.select("item")) {
+            if (items.size >= maxItemsPerFeed) break
             val title = itemEl.select("title").text().trim().ifBlank { unnamedArticleFallback }
-            val link = UrlSanitizer.stripTrackingParams(itemEl.select("link").text().trim())
+            val rawLink = UrlSanitizer.stripTrackingParams(itemEl.select("link").text().trim())
+            val link = rawLink.takeIf { it.isBlank() || EInkImageOptimizer.isSafeExternalUrl(it) } ?: continue
             val author = itemEl.select("dc\\:creator, author").text().trim().takeIf { it.isNotBlank() }
             val pubDate = itemEl.select("pubDate").text().trim().takeIf { it.isNotBlank() }
 
@@ -284,7 +323,7 @@ class RssFeedParser {
             }
 
             val plainText = parsedContent.text()
-            val wordCount = plainText.split("\\s+".toRegex()).filter { it.isNotBlank() }.size
+            val wordCount = countWords(plainText)
             val readingTimeMinutes = maxOf(1, (wordCount / 210.0).roundToInt())
 
             val parsedDate = DateUtils.parseDate(pubDate)
@@ -338,10 +377,13 @@ class RssFeedParser {
         } catch (_: Throwable) {
             "Untitled Article"
         }
+        val maxItemsPerFeed = 200
         for (entry in doc.select("entry")) {
+            if (items.size >= maxItemsPerFeed) break
             val title = entry.select("title").text().trim().ifBlank { unnamedArticleFallback }
             val rawLink = entry.select("link[rel=alternate]").attr("href").ifBlank { entry.select("link").attr("href") }.trim()
-            val link = UrlSanitizer.stripTrackingParams(rawLink)
+            val cleanedLink = UrlSanitizer.stripTrackingParams(rawLink)
+            val link = cleanedLink.takeIf { it.isBlank() || EInkImageOptimizer.isSafeExternalUrl(it) } ?: continue
             val author = entry.select("author > name").text().trim().takeIf { it.isNotBlank() }
             val pubDate = entry.select("published, updated").text().trim().takeIf { it.isNotBlank() }
 
@@ -366,7 +408,7 @@ class RssFeedParser {
             }
 
             val plainText = parsedContent.text()
-            val wordCount = plainText.split("\\s+".toRegex()).filter { it.isNotBlank() }.size
+            val wordCount = countWords(plainText)
             val readingTimeMinutes = maxOf(1, (wordCount / 210.0).roundToInt())
 
             val parsedDate = DateUtils.parseDate(pubDate)
@@ -405,5 +447,19 @@ class RssFeedParser {
             nextPageUrl = nextPageUrl,
             items = items
         )
+    }
+
+    private fun countWords(text: String): Int {
+        var count = 0
+        var inWord = false
+        for (i in 0 until text.length) {
+            if (text[i].isWhitespace()) {
+                inWord = false
+            } else if (!inWord) {
+                inWord = true
+                count++
+            }
+        }
+        return count
     }
 }

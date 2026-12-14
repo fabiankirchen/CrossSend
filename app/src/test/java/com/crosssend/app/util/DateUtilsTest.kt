@@ -54,6 +54,9 @@ class DateUtilsTest {
         assertEquals(2025, deCal.get(Calendar.YEAR))
         assertEquals(Calendar.MARCH, deCal.get(Calendar.MONTH))
         assertEquals(15, deCal.get(Calendar.DAY_OF_MONTH))
+
+        assertNull(DateUtils.parseDate("28.11.26"))
+        assertNull(DateUtils.parseDate("26-11-28"))
     }
 
     @Test
@@ -150,5 +153,14 @@ class DateUtilsTest {
             DateUtils.formatRelativeOrDate(sameYearDate)
         )
         assertEquals("15.05.2020", DateUtils.formatRelativeOrDate(oldYearDate))
+    }
+
+    @Test
+    fun `parseDate parses German, ISO, RFC dates and returns null cleanly on invalid input`() {
+        assertNotNull(DateUtils.parseDate("2026-11-15T12:30:00Z"))
+        assertNotNull(DateUtils.parseDate("Sun, 15 Nov 2026 12:30:00 +0100"))
+        assertNotNull(DateUtils.parseDate("15.11.2026"))
+        assertNotNull(DateUtils.parseDate("15.11.2026 14:30"))
+        assertNull(DateUtils.parseDate("not-a-date-at-all"))
     }
 }

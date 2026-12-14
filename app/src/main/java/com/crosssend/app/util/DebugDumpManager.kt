@@ -1,7 +1,6 @@
 package com.crosssend.app.util
 
 import android.content.Context
-import android.util.Log
 import androidx.core.content.edit
 import com.crosssend.app.converter.ExtractedArticle
 import java.io.File
@@ -13,9 +12,14 @@ object DebugDumpManager {
     private const val TAG = "CrossSendDebug"
     private const val PREFS_NAME = "crosssend_prefs"
     private const val PREF_DEBUG_ENABLED = "debug_dump_enabled"
+    private const val PREF_DEBUG_ENABLED_AT = "debug_dump_enabled_at"
+    private const val AUTO_DISABLE_MS = 24L * 60L * 60L * 1000L
+    private val EMAIL_REGEX = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+    private val HIDDEN_INPUT_REGEX = Regex("<input[^>]*type=[\"']?hidden[\"']?[^>]*>", RegexOption.IGNORE_CASE)
+    private val SCRIPT_BLOCK_REGEX = Regex("<script\\b[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE)
 
     fun getDumpsRootDir(context: Context): File {
-        return File(context.filesDir, "debug_dumps").apply { mkdirs() }
+        return File(context.cacheDir, "debug_dumps").apply { mkdirs() }
     }
 
     fun getDebugDir(context: Context): File = getDumpsRootDir(context)
@@ -23,25 +27,65 @@ object DebugDumpManager {
     fun isEnabled(context: Context): Boolean = isDebugDumpEnabled(context)
 
     fun isDebugDumpEnabled(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(PREF_DEBUG_ENABLED, false) // Opt-in only
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(PREF_DEBUG_ENABLED, false)) return false
+        val enabledAt = prefs.getLong(PREF_DEBUG_ENABLED_AT, 0L)
+        if (enabledAt > 0L && System.currentTimeMillis() - enabledAt > AUTO_DISABLE_MS) {
+            prefs.edit { putBoolean(PREF_DEBUG_ENABLED, false) }
+            return false
+        }
+        return true
     }
 
     fun setDebugDumpEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit {
                 putBoolean(PREF_DEBUG_ENABLED, enabled)
+                if (enabled) {
+                    putLong(PREF_DEBUG_ENABLED_AT, System.currentTimeMillis())
+                } else {
+                    remove(PREF_DEBUG_ENABLED_AT)
+                }
             }
+    }
+
+    private val SECRET_QUERY_PARAM_REGEX =
+        Regex("(?i)([?&](?:token|access_token|auth|sig|signature|key|api_key|apikey|secret|password|pwd)=)[^&\\s\"'<>]+")
+
+    private fun redactDumpText(raw: String): String {
+        return raw
+            .replace(SCRIPT_BLOCK_REGEX, "<!-- redacted-script -->")
+            .replace(HIDDEN_INPUT_REGEX, "<!-- redacted-hidden-input -->")
+            .replace(EMAIL_REGEX, "<redacted-email>")
+            .replace(SECRET_QUERY_PARAM_REGEX, "$1<redacted>")
+    }
+
+    fun pruneOldDumps(context: Context) {
+        try {
+            val legacyInternal = File(context.filesDir, "debug_dumps")
+            if (legacyInternal.exists()) legacyInternal.deleteRecursively()
+            val cutoff = System.currentTimeMillis() - 7 * 24 * 3600 * 1000L
+            val rootDir = getDumpsRootDir(context)
+            rootDir.listFiles()?.forEach { file ->
+                if (file.isDirectory && file.lastModified() < cutoff) {
+                    file.deleteRecursively()
+                }
+            }
+        } catch (e: Exception) {
+            SafeLogger.w(TAG, "Failed to cleanup old debug dumps", e)
+        }
     }
 
     fun clearAllDumps(context: Context): Int {
         try {
+            val legacyInternal = File(context.filesDir, "debug_dumps")
+            if (legacyInternal.exists()) legacyInternal.deleteRecursively()
             context.getExternalFilesDir(null)?.let {
                 val legacy = File(it, "debug_dumps")
                 if (legacy.exists()) legacy.deleteRecursively()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to clear legacy debug dumps", e)
+            SafeLogger.w(TAG, "Failed to clear legacy debug dumps", e)
         }
         val dir = getDumpsRootDir(context)
         val files = dir.listFiles() ?: return 0
@@ -78,69 +122,60 @@ object DebugDumpManager {
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to clean legacy external debug dumps", e)
+                SafeLogger.w(TAG, "Failed to clean legacy external debug dumps", e)
             }
 
             // Cleanup dumps older than 7 days
-            try {
-                val cutoff = System.currentTimeMillis() - 7 * 24 * 3600 * 1000L
-                val rootDir = getDumpsRootDir(context)
-                rootDir.listFiles()?.forEach { file ->
-                    if (file.isDirectory && file.lastModified() < cutoff) {
-                        file.deleteRecursively()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to cleanup old debug dumps", e)
-            }
+            pruneOldDumps(context)
 
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val rawTitle = article?.title ?: inputSubject ?: "debug_item"
-            val safeTitle = rawTitle.replace("[^a-zA-Z0-9_-]".toRegex(), "_").take(40)
-            val dumpDir = File(getDumpsRootDir(context), "${timestamp}_${safeTitle}").apply { mkdirs() }
+            val opaqueSuffix = java.util.UUID.randomUUID().toString().take(8)
+            val dumpDir = File(getDumpsRootDir(context), "${timestamp}_${opaqueSuffix}").apply { mkdirs() }
 
-            // 1. Raw Input
+            // 1. Raw Input (redacted)
             val isHtml = rawInput.trim().startsWith("<") || sourceType.contains("HTML") || sourceType.contains("WEB") || sourceType.contains("RSS")
             val inputFileName = if (isHtml) "input_raw.html" else "input_raw.txt"
-            File(dumpDir, inputFileName).writeText(rawInput)
+            File(dumpDir, inputFileName).writeText(redactDumpText(rawInput))
 
-            // 2. Metadata
+            // 2. Metadata (redacted)
             val metaBuilder = StringBuilder()
             metaBuilder.appendLine("=== CROSSSEND DEBUG DUMP ===")
             metaBuilder.appendLine("Timestamp: $timestamp")
             metaBuilder.appendLine("Source Type: $sourceType")
-            metaBuilder.appendLine("Source URL: ${sourceUrl ?: "n/a"}")
-            metaBuilder.appendLine("Input Subject/Title: ${inputSubject ?: "n/a"}")
-            metaBuilder.appendLine("")
-            metaBuilder.appendLine("--- Extracted Article Info ---")
-            metaBuilder.appendLine("Extracted Title: ${article?.title ?: "n/a"}")
-            metaBuilder.appendLine("Extracted Subtitle: ${article?.subtitle ?: "n/a"}")
-            metaBuilder.appendLine("Extracted Author: ${article?.author ?: "n/a"}")
-            metaBuilder.appendLine("Site Name: ${article?.siteName ?: "n/a"}")
-            metaBuilder.appendLine("Published Date: ${article?.publishedDate ?: "n/a"}")
+            metaBuilder.appendLine("Source URL: ${sourceUrl?.let { SafeLogger.sanitizeMessage(SafeLogger.redactUrl(it)) } ?: "n/a"}")
             metaBuilder.appendLine("Word Count: ${article?.wordCount ?: 0}")
             metaBuilder.appendLine("Reading Time: ${article?.readingTimeMinutes ?: 0} min")
-            metaBuilder.appendLine("Lead Image URL: ${article?.leadImageUrl ?: "n/a"}")
+            metaBuilder.appendLine("Lead Image URL: ${article?.leadImageUrl?.let { SafeLogger.sanitizeMessage(SafeLogger.redactUrl(it)) } ?: "n/a"}")
             metaBuilder.appendLine("Inline Images Count: ${article?.imageUrls?.size ?: 0}")
             metaBuilder.appendLine("")
-            metaBuilder.appendLine("Output EPUB: ${epubFile?.absolutePath ?: "n/a"}")
+            val epubSize = if (epubFile != null && epubFile.exists()) "${epubFile.length()} bytes" else "n/a"
+            metaBuilder.appendLine("Output EPUB: ${epubFile?.absolutePath?.let { SafeLogger.redactPath(it) } ?: "n/a"} ($epubSize)")
 
             File(dumpDir, "metadata.txt").writeText(metaBuilder.toString())
 
-            // 3. Extracted Clean HTML
+            // 3. Extracted Clean HTML (redacted)
             if (article != null && article.contentHtml.isNotBlank()) {
-                File(dumpDir, "extracted_clean.html").writeText(article.contentHtml)
+                File(dumpDir, "extracted_clean.html").writeText(redactDumpText(article.contentHtml))
             }
 
-            // 4. Output EPUB
-            if (epubFile != null && epubFile.exists()) {
-                val destEpub = File(dumpDir, "output.epub")
-                epubFile.copyTo(destEpub, overwrite = true)
+            // Enforce max 10 retained dump directories
+            try {
+                val dirs = getDumpsRootDir(context).listFiles()
+                    ?.filter { it.isDirectory }
+                    ?.sortedBy { it.lastModified() }
+                    ?.toMutableList()
+                if (dirs != null) {
+                    while (dirs.size > 10) {
+                        dirs.removeAt(0).deleteRecursively()
+                    }
+                }
+            } catch (e: Exception) {
+                SafeLogger.w(TAG, "Failed to prune excess debug dumps", e)
             }
 
-            Log.i(TAG, "✓ DEBUG DUMP RECORDED: ${dumpDir.absolutePath}")
+            SafeLogger.d(TAG, "Debug dump recorded: ${SafeLogger.redactPath(dumpDir.absolutePath)}")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to record debug dump", e)
+            SafeLogger.e(TAG, "Failed to record debug dump", e)
         }
     }
 }

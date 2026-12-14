@@ -42,6 +42,9 @@ data class AppSettings(
     val autoDeleteLocalAfterSync: Boolean = false,
     val shareFlowMode: ShareFlowMode = ShareFlowMode.SMART_SHEET,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val showCardDeleteButton: Boolean = false,
+    val allowVpnBypassInApMode: Boolean = false,
+    val autoFetchManifestArticles: Boolean = false,
     val articlesFolder: String = DEFAULT_ARTICLES_FOLDER,
     val booksFolder: String = DEFAULT_BOOKS_FOLDER,
     val textsFolder: String = DEFAULT_TEXTS_FOLDER,
@@ -219,6 +222,9 @@ class AppSettingsRepository(context: Context) {
             autoDeleteLocalAfterSync = prefs.getBoolean(KEY_AUTO_DELETE_LOCAL_AFTER_SYNC, false),
             shareFlowMode = shareMode,
             themeMode = themeMode,
+            showCardDeleteButton = prefs.getBoolean(KEY_SHOW_CARD_DELETE_BUTTON, false),
+            allowVpnBypassInApMode = prefs.getBoolean(KEY_ALLOW_VPN_BYPASS_IN_AP_MODE, false),
+            autoFetchManifestArticles = prefs.getBoolean(KEY_AUTO_FETCH_MANIFEST_ARTICLES, false),
             articlesFolder = prefs.getString(KEY_ARTICLES_FOLDER, AppSettings.DEFAULT_ARTICLES_FOLDER)
                 ?: AppSettings.DEFAULT_ARTICLES_FOLDER,
             booksFolder = prefs.getString(KEY_BOOKS_FOLDER, AppSettings.DEFAULT_BOOKS_FOLDER)
@@ -243,6 +249,9 @@ class AppSettingsRepository(context: Context) {
             putBoolean(KEY_AUTO_DELETE_LOCAL_AFTER_SYNC, value.autoDeleteLocalAfterSync)
             putString(KEY_SHARE_FLOW_MODE, value.shareFlowMode.name)
             putString(KEY_THEME_MODE, value.themeMode.name)
+            putBoolean(KEY_SHOW_CARD_DELETE_BUTTON, value.showCardDeleteButton)
+            putBoolean(KEY_ALLOW_VPN_BYPASS_IN_AP_MODE, value.allowVpnBypassInApMode)
+            putBoolean(KEY_AUTO_FETCH_MANIFEST_ARTICLES, value.autoFetchManifestArticles)
             putString(KEY_ARTICLES_FOLDER, value.articlesFolder)
             putString(KEY_BOOKS_FOLDER, value.booksFolder)
             putString(KEY_TEXTS_FOLDER, value.textsFolder)
@@ -272,6 +281,9 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_AUTO_DELETE_LOCAL_AFTER_SYNC = "settings_auto_delete_local_after_sync"
         private const val KEY_SHARE_FLOW_MODE = "settings_share_flow_mode"
         private const val KEY_THEME_MODE = "settings_theme_mode"
+        private const val KEY_SHOW_CARD_DELETE_BUTTON = "settings_show_card_delete_button"
+        private const val KEY_ALLOW_VPN_BYPASS_IN_AP_MODE = "settings_allow_vpn_bypass_in_ap_mode"
+        private const val KEY_AUTO_FETCH_MANIFEST_ARTICLES = "settings_auto_fetch_manifest_articles"
         private const val KEY_ARTICLES_FOLDER = "settings_articles_folder"
         private const val KEY_BOOKS_FOLDER = "settings_books_folder"
         private const val KEY_TEXTS_FOLDER = "settings_texts_folder"

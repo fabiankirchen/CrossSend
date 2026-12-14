@@ -22,12 +22,30 @@ android {
         applicationId = "com.crosssend.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.1.0-beta.4"
+        versionCode = 8
+        versionName = "1.1.0-beta.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary = true
+    }
+
+    androidResources {
+        localeFilters += listOf("en", "de")
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    packaging {
+        resources {
+            excludes += listOf(
+                "META-INF/README.md",
+                "META-INF/*.version",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/version-control-info.textproto"
+            )
         }
     }
 
@@ -63,6 +81,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            vcsInfo {
+                include = false
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -97,13 +118,17 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     lint {
         checkReleaseBuilds = true
         abortOnError = true
         disable += "NullSafeMutableLiveData"
-        disable += "ObsoleteSdkInt"
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {

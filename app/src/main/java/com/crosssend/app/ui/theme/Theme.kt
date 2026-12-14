@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
@@ -35,10 +36,16 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = Color(0xFFE6E0E9),
     surfaceVariant = Color(0xFF49454F),
     onSurfaceVariant = Color(0xFFCAC4D0),
-    surfaceContainer = Color(0xFF211F26),
+    surfaceContainerLowest = Color(0xFF0F0D13),
     surfaceContainerLow = Color(0xFF1D1B20),
+    surfaceContainer = Color(0xFF211F26),
     surfaceContainerHigh = Color(0xFF2B2930),
     surfaceContainerHighest = Color(0xFF36343B),
+    surfaceDim = Color(0xFF141218),
+    surfaceBright = Color(0xFF3B383E),
+    inverseSurface = Color(0xFFE6E0E9),
+    inverseOnSurface = Color(0xFF322F35),
+    inversePrimary = Color(0xFF6750A4),
     outline = Color(0xFF938F99),
     outlineVariant = Color(0xFF49454F)
 )
@@ -62,10 +69,16 @@ private val LightColorScheme = lightColorScheme(
     onSurface = Color(0xFF1D1B20),
     surfaceVariant = Color(0xFFE7E0EC),
     onSurfaceVariant = Color(0xFF49454E),
-    surfaceContainer = Color(0xFFF3EDF7),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = Color(0xFFF7F2FA),
+    surfaceContainer = Color(0xFFF3EDF7),
     surfaceContainerHigh = Color(0xFFECE6F0),
     surfaceContainerHighest = Color(0xFFE6E0E9),
+    surfaceDim = Color(0xFFDED8E1),
+    surfaceBright = Color(0xFFFEF7FF),
+    inverseSurface = Color(0xFF322F35),
+    inverseOnSurface = Color(0xFFF5EFF7),
+    inversePrimary = Color(0xFFD0BCFF),
     outline = Color(0xFF79747E),
     outlineVariant = Color(0xFFCAC4D0)
 )
@@ -136,7 +149,7 @@ fun CrossSendTheme(
     val statusColors = if (darkTheme) DarkStatusColors else LightStatusColors
 
     androidx.compose.runtime.CompositionLocalProvider(LocalStatusColors provides statusColors) {
-        MaterialTheme(
+        MaterialExpressiveTheme(
             colorScheme = colorScheme,
             motionScheme = MotionScheme.expressive(),
             shapes = ExpressiveShapes,

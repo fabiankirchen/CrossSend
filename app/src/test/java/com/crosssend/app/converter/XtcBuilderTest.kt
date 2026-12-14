@@ -28,6 +28,27 @@ class XtcBuilderTest {
     }
 
     @Test
+    fun `formatAuthorWithHost combines author and host cleanly without duplicates`() {
+        assertEquals(
+            "Elizabeth Lopatto, theverge.com",
+            DomainHostUtils.formatAuthorWithHost("Elizabeth Lopatto", "https://www.theverge.com/2025/1/1/story")
+        )
+        assertEquals(
+            "theverge.com",
+            DomainHostUtils.formatAuthorWithHost("theverge.com", "https://www.theverge.com/story")
+        )
+        assertEquals(
+            "theverge.com",
+            DomainHostUtils.formatAuthorWithHost(null, "https://www.theverge.com/story")
+        )
+        assertEquals(
+            "Max Mustermann",
+            DomainHostUtils.formatAuthorWithHost("Max Mustermann", null)
+        )
+        assertNull(DomainHostUtils.formatAuthorWithHost("Unknown", null))
+    }
+
+    @Test
     fun `encodeXthPage packs column-major right-to-left 2-bit planes accurately`() {
         val width = 8
         val height = 8
@@ -673,5 +694,109 @@ class XtcBuilderTest {
             )
         )
         assertArrayEquals(expectedBytes, actualFile.readBytes())
+    }
+
+    @Test
+    fun `buildXtchFromPageFile prepends leadingPageBlob with accurate page count and offsets`() {
+        val w = 16
+        val h = 16
+        val coverLevels = ByteArray(w * h) { XtcBuilder.LEVEL_BLACK }
+        coverLevels[0] = XtcBuilder.LEVEL_WHITE
+        val page1Levels = ByteArray(w * h) { XtcBuilder.LEVEL_WHITE }
+        page1Levels[1] = XtcBuilder.LEVEL_DARK_GRAY
+        val page2Levels = ByteArray(w * h) { XtcBuilder.LEVEL_LIGHT_GRAY }
+        page2Levels[w * h - 1] = XtcBuilder.LEVEL_BLACK
+
+        val coverBlob = XtcBuilder.encodeXthPage(w, h, coverLevels)
+        val page1Blob = XtcBuilder.encodeXthPage(w, h, page1Levels)
+        val page2Blob = XtcBuilder.encodeXthPage(w, h, page2Levels)
+
+        val pageBlobFile = tempFolder.newFile("streamed_pages_only.bin")
+        pageBlobFile.outputStream().use { out ->
+            out.write(page1Blob)
+            out.write(page2Blob)
+        }
+
+        val fixedCreateTimeSec = 1_700_000_000L
+        val outFile = tempFolder.newFile("with_leading_cover.xtch")
+        assertTrue(
+            XtcBuilder.buildXtchFromPageFile(
+                outputFile = outFile,
+                title = "Leading Cover Test",
+                author = "CrossSend",
+                pageBlobFile = pageBlobFile,
+                pageSizes = listOf(page1Blob.size, page2Blob.size),
+                width = w,
+                height = h,
+                language = "en-US",
+                createTimeSec = fixedCreateTimeSec,
+                leadingPageBlob = coverBlob
+            )
+        )
+
+        val info = XtcBuilder.readXtchInfo(outFile)
+        assertNotNull(info)
+        assertEquals(3, info?.pageCount)
+
+        // Verify header dataOffset and each index entry's offset & size
+        val bytes = outFile.readBytes()
+        val headerBuf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val indexOffset = headerBuf.getLong(24).toInt()
+        val dataOffset = headerBuf.getLong(32)
+        val expectedDataOffset = (XtcBuilder.HEADER_SIZE + XtcBuilder.METADATA_SIZE + 3 * XtcBuilder.PAGE_INDEX_ENTRY_SIZE).toLong()
+        assertEquals(expectedDataOffset, dataOffset)
+
+        val expectedSizes = listOf(coverBlob.size, page1Blob.size, page2Blob.size)
+        var runningOffset = dataOffset
+        for (i in expectedSizes.indices) {
+            val entryBase = indexOffset + i * XtcBuilder.PAGE_INDEX_ENTRY_SIZE
+            assertEquals(runningOffset, headerBuf.getLong(entryBase))
+            assertEquals(expectedSizes[i], headerBuf.getInt(entryBase + 8))
+            assertEquals(w, headerBuf.getShort(entryBase + 12).toInt() and 0xFFFF)
+            assertEquals(h, headerBuf.getShort(entryBase + 14).toInt() and 0xFFFF)
+            runningOffset += expectedSizes[i].toLong()
+        }
+
+        // Verify decoded pages match cover, page1, page2 in order
+        val decoded0 = XtcBuilder.decodePagePixels(outFile, 0)!!
+        val decoded1 = XtcBuilder.decodePagePixels(outFile, 1)!!
+        val decoded2 = XtcBuilder.decodePagePixels(outFile, 2)!!
+        assertEquals(0xFFFFFFFF.toInt(), decoded0.argbPixels[0])
+        assertEquals(0xFF000000.toInt(), decoded0.argbPixels[1])
+        assertEquals(0xFF555555.toInt(), decoded1.argbPixels[1])
+        assertEquals(0xFFAAAAAA.toInt(), decoded2.argbPixels[0])
+        assertEquals(0xFF000000.toInt(), decoded2.argbPixels[w * h - 1])
+
+        // Verify byte-for-byte parity with buildXtch(listOf(coverBlob, page1Blob, page2Blob))
+        val expectedFile = tempFolder.newFile("expected_leading_cover.xtch")
+        expectedFile.outputStream().use { out ->
+            XtcBuilder.writeXtch(
+                output = out,
+                title = "Leading Cover Test",
+                author = "CrossSend",
+                xthPages = listOf(coverBlob, page1Blob, page2Blob),
+                width = w,
+                height = h,
+                createTimeSec = fixedCreateTimeSec
+            )
+        }
+        assertArrayEquals(expectedFile.readBytes(), bytes)
+    }
+
+    @Test
+    fun `XthScratchBuffers uses 3-row rolling buffer and buildXtchFromPageFile validates bounds`() {
+        val scratch = XtcBuilder.XthScratchBuffers(16 * 16, 16)
+        assertEquals(3 * 16, scratch.work.size)
+        val pixels = IntArray(16 * 16) { idx -> if (idx % 2 == 0) 0xFFFFFFFF.toInt() else 0xFF000000.toInt() }
+        val blob = XtcBuilder.pixelsToXthPage(pixels, 16, 16, scratch = scratch)
+        assertTrue(blob.isNotEmpty())
+
+        val blobFile = tempFolder.newFile("bounds_pages.bin")
+        blobFile.writeBytes(blob)
+        val outFile = tempFolder.newFile("bounds_out.xtch")
+
+        // Reject non-positive pageSizes and out-of-range dimensions
+        assertFalse(XtcBuilder.buildXtchFromPageFile(outFile, "Test", null, blobFile, listOf(0), 16, 16))
+        assertFalse(XtcBuilder.buildXtchFromPageFile(outFile, "Test", null, blobFile, listOf(blob.size), 70000, 16))
     }
 }

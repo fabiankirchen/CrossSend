@@ -2,8 +2,8 @@ package com.crosssend.app.network
 
 import android.content.Context
 import android.net.Network
-import android.util.Log
 import androidx.core.content.edit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,32 +37,53 @@ data class CrossPointStatus(
     val firmwareFamily: String? = null,
     val pluginApi: Int? = null,
     val pluginCapabilities: List<String> = emptyList(),
-    val vectorFonts: Boolean = false
+    val vectorFonts: Boolean = false,
+    val embeddedFonts: Boolean = false,
+    val rawDeviceName: String? = null
 ) {
-    val isX3: Boolean get() = (deviceModel ?: "").contains("X3", ignoreCase = true)
-    val isA4: Boolean get() = (deviceModel ?: "").let { it.contains("A4", ignoreCase = true) || it.contains("EEGOREAD", ignoreCase = true) || it.contains("EEGO", ignoreCase = true) }
-    val isM5: Boolean get() = (deviceModel ?: "").let { it.contains("M5", ignoreCase = true) || it.contains("PAPER", ignoreCase = true) }
+    val isX3: Boolean get() = (deviceModel ?: "").let { TOKEN_X3_REGEX.containsMatchIn(it.uppercase()) }
+    val isA4: Boolean get() = (deviceModel ?: "").let { val u = it.uppercase(); TOKEN_A4_REGEX.containsMatchIn(u) || u.contains("EEGOREAD") || u.contains("EEGO") }
+    val isPaperMono: Boolean get() = (deviceModel ?: "").contains("PAPERMONO", ignoreCase = true)
+    val isM5: Boolean get() = !isPaperMono && (deviceModel ?: "").let { val u = it.uppercase(); u.contains("M5PAPER") || u.contains("M5STACK") || TOKEN_M5_REGEX.containsMatchIn(u) }
     val isPicco: Boolean get() = (deviceModel ?: "").let { it.contains("PICCO", ignoreCase = true) || it.contains("PICO", ignoreCase = true) || it.contains("BOOX", ignoreCase = true) }
-    val isMurphy: Boolean get() = (deviceModel ?: "").let { it.contains("MURPHY", ignoreCase = true) || it.contains("M4", ignoreCase = true) }
-    val isReterminal: Boolean get() = (deviceModel ?: "").let { it.contains("RETERMINAL", ignoreCase = true) || it.contains("METALIO", ignoreCase = true) || it.contains("STICKY", ignoreCase = true) }
-    val isX4: Boolean get() = !isX3 && !isA4 && !isM5 && !isPicco && !isReterminal && !isMurphy
+    val isMurphy: Boolean get() = (deviceModel ?: "").let { val u = it.uppercase(); u.contains("MURPHY") || TOKEN_M4_REGEX.containsMatchIn(u) }
+    val isOnePage: Boolean get() = (deviceModel ?: "").contains("ONEPAGE", ignoreCase = true)
+    val isMetalioPlus: Boolean get() = (deviceModel ?: "").let { it.contains("METALIO", ignoreCase = true) && it.contains("PLUS", ignoreCase = true) }
+    val isReterminal: Boolean get() = !isMetalioPlus && (deviceModel ?: "").let { it.contains("RETERMINAL", ignoreCase = true) || it.contains("METALIO", ignoreCase = true) || it.contains("STICKY", ignoreCase = true) }
+    val isX4: Boolean get() = !isX3 && !isA4 && !isPaperMono && !isM5 && !isPicco && !isReterminal && !isMurphy && !isOnePage && !isMetalioPlus
+
+    private companion object {
+        val TOKEN_X3_REGEX = Regex("(?<![A-Z0-9])X3(?![A-Z0-9])")
+        val TOKEN_A4_REGEX = Regex("(?<![A-Z0-9])A4(?![A-Z0-9])")
+        val TOKEN_M5_REGEX = Regex("(?<![A-Z0-9])M5(?![A-Z0-9])")
+        val TOKEN_M4_REGEX = Regex("(?<![A-Z0-9])M4(?![A-Z0-9])")
+    }
 
     val screenWidth: Int get() = customScreenWidth ?: when {
         isX3 -> 528
         isA4 -> 552
         isM5 -> 540
-        else -> 480 // X4, PICCO, RETERMINAL, MURPHY
+        isMetalioPlus -> 684
+        else -> 480 // X4, PICCO, RETERMINAL, MURPHY, ONEPAGE
     }
 
     val screenHeight: Int get() = customScreenHeight ?: when {
         isX3 -> 792
         isA4 -> 768
         isM5 -> 960
-        else -> 800 // X4, PICCO, RETERMINAL, MURPHY
+        isMetalioPlus -> 1216
+        else -> 800 // X4, PICCO, RETERMINAL, MURPHY, ONEPAGE
     }
 }
 
 typealias CrossPointDeviceStatus = CrossPointStatus
+
+data class CrossPointFontsInfo(
+    val supported: Boolean,
+    val vectorFonts: Boolean,
+    val maxFamilies: Int = 128,
+    val families: List<String> = emptyList()
+)
 
 data class CrossPointPluginItem(
     val name: String,
@@ -89,6 +110,7 @@ class CrossPointDeviceClient(
     private val tag = "CrossPointDeviceClient"
 
     companion object {
+        private val CAMEL_CASE_REGEX = Regex("([A-Z])")
         private const val MAX_CRYPTO_PAYLOAD_BYTES = 64 * 1024
         private const val MAX_API_RESPONSE_BYTES = 2L * 1024 * 1024
 
@@ -140,7 +162,16 @@ class CrossPointDeviceClient(
                 fwVer
             }
 
-            val rawModel = obj.optString("device", obj.optString("board", obj.optString("model", obj.optString("hostname", "CrossPoint Reader")))).ifBlank { "CrossPoint Reader" }
+            val explicitModel = listOf("device", "board", "model")
+                .firstNotNullOfOrNull { key ->
+                    if (obj.has(key) && !obj.isNull(key)) obj.optString(key).trim().takeIf { it.isNotBlank() } else null
+                }
+            val hostnameModel = if (obj.has("hostname") && !obj.isNull("hostname")) {
+                obj.optString("hostname").trim().takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            val rawModel = explicitModel ?: hostnameModel ?: "CrossPoint Reader"
 
             val widthOpt = when {
                 obj.has("width") -> obj.optInt("width")
@@ -156,7 +187,9 @@ class CrossPointDeviceClient(
                 else -> null
             }?.takeIf { it > 0 }
 
-            val profile = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString(rawModel)
+            val profile = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString(
+                explicitModel ?: rawModel
+            )
             val detectedModel = if (profile != com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.X4) {
                 profile.id
             } else {
@@ -178,6 +211,12 @@ class CrossPointDeviceClient(
                 }
             }
 
+            val embeddedFonts = when {
+                obj.has("embeddedFonts") && !obj.isNull("embeddedFonts") -> obj.optBoolean("embeddedFonts", false)
+                obj.has("embedded_fonts") && !obj.isNull("embedded_fonts") -> obj.optBoolean("embedded_fonts", false)
+                else -> false
+            }
+
             return CrossPointStatus(
                 ip = obj.optString("ip", fallbackIp),
                 wifiMode = obj.optString("mode", obj.optString("wifi_mode", "AP")),
@@ -193,7 +232,30 @@ class CrossPointDeviceClient(
                 firmwareFamily = family.ifBlank { null },
                 pluginApi = pluginApi,
                 pluginCapabilities = pluginCapabilities,
-                vectorFonts = vectorFonts
+                vectorFonts = vectorFonts,
+                embeddedFonts = embeddedFonts,
+                rawDeviceName = rawModel
+            )
+        }
+
+        internal fun parseFontsJson(jsonStr: String): CrossPointFontsInfo {
+            val obj = JSONObject(jsonStr.ifBlank { "{}" })
+            val vectorFonts = obj.optBoolean("vectorFonts", obj.optBoolean("vector_fonts", false))
+            val maxFamilies = obj.optInt("maxFamilies", obj.optInt("max_families", 128))
+            val arr = obj.optJSONArray("families")
+            val families = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val name = arr.optString(i).trim()
+                        if (name.isNotEmpty()) add(name)
+                    }
+                }
+            }
+            return CrossPointFontsInfo(
+                supported = true,
+                vectorFonts = vectorFonts,
+                maxFamilies = maxFamilies,
+                families = families
             )
         }
 
@@ -216,10 +278,21 @@ class CrossPointDeviceClient(
             return rawStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         }
     }
-    private val baseClient = OkHttpClient.Builder()
+    private val baseClient: OkHttpClient = (resolveWifiManager()?.localDeviceBaseClient?.newBuilder()
+        ?: OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 4
+                maxRequestsPerHost = 2
+            })
+            .connectionPool(okhttp3.ConnectionPool(2, 15, TimeUnit.SECONDS))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns())
+            .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+            .addNetworkInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+        )
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
-        .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
         .build()
 
     @Volatile
@@ -235,7 +308,8 @@ class CrossPointDeviceClient(
         if (e is ConnectException ||
             e is UnknownHostException ||
             e is NoRouteToHostException ||
-            e is SocketTimeoutException
+            e is SocketTimeoutException ||
+            e is SecurityException
         ) {
             resolveWifiManager()?.reportDeviceUnreachable()
         }
@@ -243,33 +317,28 @@ class CrossPointDeviceClient(
 
     private val client: OkHttpClient
         get() {
-            val apNet = resolveWifiManager()?.getApNetwork() ?: return baseClient
+            val apNet = resolveWifiManager()?.getApNetwork()
+            if (apNet == null) {
+                if (cachedApNetwork != null || cachedApClient != null) {
+                    synchronized(this) {
+                        cachedApNetwork = null
+                        cachedApClient = null
+                    }
+                }
+                return baseClient
+            }
             val existing = cachedApClient
-            if (existing != null && apNet === cachedApNetwork) {
+            if (existing != null && apNet == cachedApNetwork) {
                 return existing
             }
             return synchronized(this) {
                 val current = cachedApClient
-                if (current != null && apNet === cachedApNetwork) {
+                if (current != null && apNet == cachedApNetwork) {
                     current
                 } else {
                     val newClient = baseClient.newBuilder()
                         .socketFactory(apNet.socketFactory)
-                        .dns(object : okhttp3.Dns {
-                            override fun lookup(hostname: String): List<java.net.InetAddress> {
-                                return try {
-                                    apNet.getAllByName(hostname).toList()
-                                } catch (_: Exception) {
-                                    val localAddrs = java.net.InetAddress.getAllByName(hostname).filter { addr ->
-                                        LocalDeviceHostValidator.isAllowedLocalAddress(addr)
-                                    }
-                                    if (localAddrs.isEmpty()) {
-                                        throw UnknownHostException("Blocked non-local fallback DNS resolution for AP host: $hostname")
-                                    }
-                                    localAddrs
-                                }
-                            }
-                        })
+                        .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns(apNet))
                         .build()
                     cachedApNetwork = apNet
                     cachedApClient = newClient
@@ -295,17 +364,30 @@ class CrossPointDeviceClient(
 
                 try {
                     val ctx = context ?: com.crosssend.app.CrossSendApp.instance
+                    val prefs = ctx.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+                    val previousModel = prefs.getString("device_model", null)
                     val modelStr = status.deviceModel
-                    if (isSpecificDetectedModel(modelStr)) {
-                        val profile = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString(modelStr)
-                        saveDetectedModel(ctx, profile.id)
+                    val resolvedProfileId = if (isSpecificDetectedModel(modelStr)) {
+                        com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile
+                            .fromModelString(modelStr).id
+                    } else {
+                        null
                     }
-                    if (status.customScreenWidth != null && status.customScreenHeight != null) {
-                        ctx.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
-                            .edit {
-                                putInt("screen_width", status.customScreenWidth)
-                                putInt("screen_height", status.customScreenHeight)
-                            }
+                    prefs.edit {
+                        if (resolvedProfileId != null) {
+                            putString("device_model", resolvedProfileId)
+                        }
+                        if (!status.firmwareFamily.isNullOrBlank()) {
+                            putString("firmware_family", status.firmwareFamily)
+                        }
+                        if (status.customScreenWidth != null && status.customScreenHeight != null) {
+                            putInt("screen_width", status.customScreenWidth)
+                            putInt("screen_height", status.customScreenHeight)
+                        } else if (resolvedProfileId != null && resolvedProfileId != previousModel) {
+                            // Clear stale dimensions from a previously paired reader when switching models
+                            remove("screen_width")
+                            remove("screen_height")
+                        }
                     }
                 } catch (_: Exception) {}
 
@@ -313,6 +395,7 @@ class CrossPointDeviceClient(
                 Result.success(status)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
@@ -342,9 +425,11 @@ class CrossPointDeviceClient(
                         )
                     )
                 }
+                resolveWifiManager()?.onTransferProgress()
                 Result.success(list)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
@@ -392,9 +477,9 @@ class CrossPointDeviceClient(
                                 options.add(optionsArr.optString(j))
                             }
                         }
-                        val minVal = if (item.has("min")) item.optDouble("min") else null
-                        val maxVal = if (item.has("max")) item.optDouble("max") else null
-                        val stepVal = if (item.has("step")) item.optDouble("step") else null
+                        val minVal = if (item.has("min") && !item.isNull("min")) item.optDouble("min").takeIf { it.isFinite() } else null
+                        val maxVal = if (item.has("max") && !item.isNull("max")) item.optDouble("max").takeIf { it.isFinite() } else null
+                        val stepVal = if (item.has("step") && !item.isNull("step")) item.optDouble("step").takeIf { it.isFinite() } else null
                         list.add(
                             CrossPointSettingItem(
                                 key = key,
@@ -423,7 +508,7 @@ class CrossPointDeviceClient(
                         list.add(
                             CrossPointSettingItem(
                                 key = key,
-                                name = key.replace("([A-Z])".toRegex(), " $1").trim().replaceFirstChar { it.uppercase() },
+                                name = CAMEL_CASE_REGEX.replace(key, " $1").trim().replaceFirstChar { it.uppercase() },
                                 category = defaultDeviceCategory,
                                 type = type,
                                 value = value
@@ -432,9 +517,11 @@ class CrossPointDeviceClient(
                     }
                 }
 
+                resolveWifiManager()?.onTransferProgress()
                 Result.success(list)
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
@@ -455,23 +542,55 @@ class CrossPointDeviceClient(
 
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    resolveWifiManager()?.onTransferProgress()
                     Result.success(true)
                 } else {
                     Result.failure(Exception("HTTP ${response.code}"))
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
     }
 
-    suspend fun uploadFont(baseUrl: String, familyName: String, fontFile: File): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun fetchFonts(baseUrl: String): CrossPointFontsInfo? = withContext(Dispatchers.IO) {
+        try {
+            val url = "${baseUrl.trimEnd('/')}/api/fonts"
+            val request = Request.Builder().url(url).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext null
+                }
+                val jsonStr = response.body?.let {
+                    com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, MAX_API_RESPONSE_BYTES)
+                } ?: "{}"
+                resolveWifiManager()?.onTransferProgress()
+                parseFontsJson(jsonStr)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            notifyIfUnreachable(e)
+            null
+        }
+    }
+
+    suspend fun uploadFont(
+        baseUrl: String,
+        familyName: String,
+        fontFile: File,
+        originalFileName: String = fontFile.name
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val wifiMgr = resolveWifiManager()
+        wifiMgr?.onTransferStarted()
         try {
             if (!fontFile.exists() || !fontFile.isFile) {
                 return@withContext Result.failure(IllegalArgumentException("Font file does not exist"))
             }
-            val lowerName = fontFile.name.lowercase()
+            val safeUploadName = originalFileName.trim().substringAfterLast('/').substringAfterLast('\\')
+                .ifBlank { fontFile.name }
+            val lowerName = safeUploadName.lowercase()
             if (!lowerName.endsWith(".cpfont") &&
                 !lowerName.endsWith(".ttf") &&
                 !lowerName.endsWith(".otf") &&
@@ -479,27 +598,35 @@ class CrossPointDeviceClient(
             ) {
                 return@withContext Result.failure(IllegalArgumentException("Unsupported font format (expected .cpfont, .ttf, .otf, or .ttc)"))
             }
-            val cleanFamily = familyName.trim().ifBlank { fontFile.nameWithoutExtension }
+            val cleanFamily = familyName.trim().ifBlank { safeUploadName.substringBeforeLast('.') }
             val url = "${baseUrl.trimEnd('/')}/api/fonts/upload"
             val multipartBody = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("family", cleanFamily)
-                .addFormDataPart("file", fontFile.name, fontFile.asRequestBody("application/octet-stream".toMediaType()))
+                .addFormDataPart("file", safeUploadName, fontFile.asRequestBody("application/octet-stream".toMediaType()))
                 .build()
             val request = Request.Builder()
                 .url(url)
                 .post(multipartBody)
                 .build()
-            client.newCall(request).execute().use { response ->
+            val uploadClient = client.newBuilder()
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .build()
+            uploadClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    wifiMgr?.onTransferProgress()
                     Result.success(Unit)
                 } else {
                     Result.failure(Exception("HTTP ${response.code}"))
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
+        } finally {
+            wifiMgr?.onTransferFinished()
         }
     }
 
@@ -520,12 +647,14 @@ class CrossPointDeviceClient(
                     com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, MAX_API_RESPONSE_BYTES)
                 }
                 if (response.isSuccessful) {
+                    resolveWifiManager()?.onTransferProgress()
                     Result.success(respBody ?: "{}")
                 } else {
                     Result.failure(Exception("HTTP ${response.code}${if (!respBody.isNullOrBlank()) ": ${respBody.take(200)}" else ""}"))
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
@@ -556,12 +685,14 @@ class CrossPointDeviceClient(
                     com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, MAX_API_RESPONSE_BYTES)
                 }
                 if (response.isSuccessful) {
+                    resolveWifiManager()?.onTransferProgress()
                     Result.success(respBody ?: "{}")
                 } else {
                     Result.failure(Exception("HTTP ${response.code}${if (!respBody.isNullOrBlank()) ": ${respBody.take(200)}" else ""}"))
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }
@@ -576,12 +707,14 @@ class CrossPointDeviceClient(
                     com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, MAX_API_RESPONSE_BYTES)
                 }
                 if (response.isSuccessful) {
+                    resolveWifiManager()?.onTransferProgress()
                     Result.success(respBody ?: "[]")
                 } else {
                     Result.failure(Exception("HTTP ${response.code}"))
                 }
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             notifyIfUnreachable(e)
             Result.failure(e)
         }

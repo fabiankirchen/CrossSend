@@ -12,10 +12,14 @@ import com.crosssend.app.network.WebDavClient
 import com.crosssend.app.network.WifiConnectionState
 import com.crosssend.app.util.DocumentPreviewReader
 import com.crosssend.app.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -29,12 +33,11 @@ class SyncManager(
     private val targetDirsProvider: () -> List<String> = {
         listOf("/crosssend", "/crosssend/articles", "/crosssend/books", "/crosssend/texts", "/sleep")
     },
+    private val onDeviceReachable: (suspend () -> Unit)? = null,
     private val onFetchRemoteArticle: (suspend (SyncManifestEntry) -> Boolean)? = null
 ) {
     private val tag = "SyncManager"
-    private val queueLock = Any()
-    private var isSyncRunning = false
-    private var pendingResync = false
+    private val syncMutex = Mutex()
 
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
@@ -48,219 +51,242 @@ class SyncManager(
     private val _uploadProgressByDocId = MutableStateFlow<Map<Long, Float>>(emptyMap())
     val uploadProgressByDocId: StateFlow<Map<Long, Float>> = _uploadProgressByDocId.asStateFlow()
 
-    private suspend fun ensureRemotePathHierarchy(rawPath: String) {
+    private val ensuredDirsSession = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    private suspend fun ensureRemotePathHierarchy(rawPath: String, baseUrl: String) {
         val clean = WebDavClient.sanitizeRemotePath(rawPath).trimEnd('/')
         if (clean.isBlank() || clean == "/") return
-        val segments = clean.split('/').filter { it.isNotBlank() }
-        var current = ""
-        for (segment in segments) {
-            current = "$current/$segment"
-            webDavClient.ensureDirectoryExists(current)
+        val sessionSet = ensuredDirsSession.getOrPut(baseUrl) {
+            java.util.Collections.synchronizedSet(HashSet())
+        }
+        if (clean in sessionSet) return
+        // WebDavClient.ensureDirectoryExists creates all intermediate segments in a single call.
+        if (webDavClient.ensureDirectoryExists(clean)) {
+            val segments = clean.split('/').filter { it.isNotBlank() }
+            var current = ""
+            for (segment in segments) {
+                current = "$current/$segment"
+                sessionSet.add(current)
+            }
         }
     }
 
     /**
-     * Executes a full 2-way sync with the CrossPoint Reader, coalescing concurrent triggers.
+     * Executes a full 2-way sync with the CrossPoint Reader, serializing concurrent callers via [syncMutex].
      */
     suspend fun performSync(): SyncResult = withContext(Dispatchers.IO) {
-        val shouldStart = synchronized(queueLock) {
-            if (isSyncRunning) {
-                pendingResync = true
-                false
-            } else {
-                isSyncRunning = true
-                pendingResync = false
-                true
-            }
-        }
-        if (!shouldStart) {
-            return@withContext SyncResult.Queued
-        }
+        syncMutex.withLock {
+            _isSyncing.value = true
+            _syncStatusText.value = context.getString(R.string.sync_status_checking_connection)
 
-        _isSyncing.value = true
-        _syncStatusText.value = context.getString(R.string.sync_status_checking_connection)
+            var totalUploadedCount = 0
+            var totalDeletedCount = 0
+            var failedUploadCount = 0
+            var terminalError: SyncResult.Error? = null
 
-        var totalUploadedCount = 0
-        var totalDeletedCount = 0
-        var terminalError: SyncResult.Error? = null
-
-        try {
-            var keepGoing = true
-            while (keepGoing) {
+            try {
                 if (!webDavClient.isReachable()) {
                     _syncStatusText.value = context.getString(R.string.sync_status_unreachable)
                     terminalError = SyncResult.Error(context.getString(R.string.sync_error_webdav_unreachable))
-                    break
-                }
-
-                // 1. Ensure dedicated folder structure exists
-                _syncStatusText.value = context.getString(R.string.sync_status_creating_dirs)
-                for (dir in targetDirsProvider().distinct()) {
-                    ensureRemotePathHierarchy(dir)
-                }
-
-                // 2. Handle Pending Deletions (Deletions initiated in the App)
-                _syncStatusText.value = context.getString(R.string.sync_status_deleting_files)
-                val pendingDeletes = documentDao.getPendingDeletes()
-                var deletedCount = 0
-                for (doc in pendingDeletes) {
-                    SafeLogger.d(tag, "Deleting remote file: ${SafeLogger.redactPath(doc.remotePath)}")
-                    val remoteDeleted = webDavClient.deleteFile(doc.remotePath)
-                    val remoteDir = doc.remotePath.substringBeforeLast('/', "")
-                    val readSubPath = if (remoteDir == "/" || remoteDir.isEmpty()) "/read/${doc.fileName}" else "${remoteDir.trimEnd('/')}/read/${doc.fileName}"
+                } else {
                     try {
-                        webDavClient.deleteFile(readSubPath)
+                        onDeviceReachable?.invoke()
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {}
 
-                    if (remoteDeleted) {
-                        val localFile = File(doc.localPath)
-                        val excerpt = if (doc.type != DocumentType.SLEEP) {
-                            doc.excerpt ?: try {
-                                DocumentPreviewReader.readPreviewText(doc).take(300)
-                            } catch (_: Exception) {
-                                null
-                            }
-                        } else null
+                    val currentBaseUrl = webDavClient.getBaseUrl()
+                    val pendingUploadsPreCheck = documentDao.getPendingUploads()
 
-                        // Remove local cached file
-                        if (localFile.exists()) {
-                            localFile.delete()
-                        }
-
-                        // Archive non-sleep documents in 90-day archive or delete sleep screens
-                        if (doc.type != DocumentType.SLEEP) {
-                            documentDao.markArchived(doc.id, System.currentTimeMillis(), excerpt)
-                        } else {
-                            documentDao.delete(doc)
-                        }
-                        deletedCount++
-                    }
-                }
-
-                // 3. Handle Pending Uploads (New articles, books, texts)
-                _syncStatusText.value = context.getString(R.string.sync_status_uploading_files)
-
-                // Ensure any ACSM files are routed to "/" (root) for Protected Content plugin
-                val allAcsm = documentDao.getAcsmDocumentsNeedingRootPath()
-                for (acsm in allAcsm) {
-                    documentDao.update(acsm.copy(remotePath = "/${acsm.fileName}", syncStatus = SyncStatus.PENDING_UPLOAD))
-                }
-
-                val pendingUploads = documentDao.getPendingUploads()
-                var uploadedCount = 0
-                for (doc in pendingUploads) {
-                    val localFile = File(doc.localPath)
-                    if (!localFile.exists()) {
-                        SafeLogger.w(tag, "Local file not found for upload: ${SafeLogger.redactPath(doc.localPath)}. Removing orphaned document record.")
-                        documentDao.delete(doc)
-                        continue
-                    }
-
-                    val targetPath = if (doc.fileName.endsWith(".acsm", true)) "/${doc.fileName}" else doc.remotePath
-                    val targetParent = targetPath.substringBeforeLast('/', "")
-                    if (targetParent.isNotBlank()) {
-                        ensureRemotePathHierarchy(targetParent)
-                    }
-                    _syncStatusText.value = context.getString(R.string.sync_status_sending_file, doc.fileName)
-                    _uploadProgressByDocId.value = _uploadProgressByDocId.value + (doc.id to 0f)
-                    var lastReportedProgress = 0f
-                    val progressLock = Any()
-                    val success = webDavClient.uploadFile(localFile, targetPath) { progress ->
-                        val clamped = progress.coerceIn(0f, 1f)
-                        val shouldEmit = synchronized(progressLock) {
-                            when {
-                                // Reset progress tracking if upload fell back to another transport (e.g. WS -> HTTP/WebDAV)
-                                clamped < lastReportedProgress - 0.05f -> {
-                                    lastReportedProgress = clamped
-                                    true
-                                }
-                                clamped - lastReportedProgress >= 0.02f || (clamped >= 0.99f && clamped > lastReportedProgress) -> {
-                                    lastReportedProgress = clamped
-                                    true
-                                }
-                                else -> false
-                            }
-                        }
-                        if (shouldEmit) {
-                            _uploadProgressByDocId.value = _uploadProgressByDocId.value + (doc.id to clamped)
+                    // 1. Ensure dedicated folder structure exists only when uploads are pending
+                    if (pendingUploadsPreCheck.isNotEmpty()) {
+                        _syncStatusText.value = context.getString(R.string.sync_status_creating_dirs)
+                        for (dir in targetDirsProvider().distinct()) {
+                            ensureRemotePathHierarchy(dir, currentBaseUrl)
                         }
                     }
-                    _uploadProgressByDocId.value = _uploadProgressByDocId.value - doc.id
-                    if (success) {
-                        val obsoleteRemotePath = doc.pendingDeleteRemotePath
-                        if (!obsoleteRemotePath.isNullOrBlank() && obsoleteRemotePath != targetPath) {
+
+                    // 2. Handle Pending Deletions (Deletions initiated in the App)
+                    _syncStatusText.value = context.getString(R.string.sync_status_deleting_files)
+                    val pendingDeletes = documentDao.getPendingDeletes()
+                    var deletedCount = 0
+                    for (doc in pendingDeletes) {
+                        SafeLogger.d(tag, "Deleting remote file: ${SafeLogger.redactPath(doc.remotePath)}")
+                        val remoteDeleted = webDavClient.deleteFile(doc.remotePath)
+                        if (doc.type == DocumentType.ARTICLE) {
+                            val remoteDir = doc.remotePath.substringBeforeLast('/', "")
+                            val readSubPath = if (remoteDir == "/" || remoteDir.isEmpty()) "/read/${doc.fileName}" else "${remoteDir.trimEnd('/')}/read/${doc.fileName}"
                             try {
-                                webDavClient.deleteFile(obsoleteRemotePath)
+                                webDavClient.deleteFile(readSubPath)
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Exception) {}
                         }
-                        if (obsoleteRemotePath != null) {
-                            documentDao.clearPendingDeleteRemotePath(doc.id)
-                        }
-                        if (targetPath != doc.remotePath) {
-                            documentDao.update(doc.copy(remotePath = targetPath, pendingDeleteRemotePath = null))
-                        }
-                        if (deleteLocalAfterSync() && localFile.exists()) {
-                            val cachedExcerpt = doc.excerpt?.takeIf { it.isNotBlank() } ?: try {
-                                if (doc.type != DocumentType.SLEEP) {
-                                    DocumentPreviewReader.readPreviewText(doc).take(300).takeIf { it.isNotBlank() }
-                                } else null
-                            } catch (_: Exception) {
-                                null
+
+                        if (remoteDeleted) {
+                            val localFile = File(doc.localPath)
+                            val excerpt = if (doc.type != DocumentType.SLEEP) {
+                                doc.excerpt ?: try {
+                                    DocumentPreviewReader.readPreviewText(doc).take(300)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else null
+
+                            // Remove local cached file
+                            if (localFile.exists()) {
+                                localFile.delete()
                             }
-                            if (cachedExcerpt != null && doc.excerpt.isNullOrBlank()) {
-                                documentDao.update(doc.copy(remotePath = targetPath, pendingDeleteRemotePath = null, excerpt = cachedExcerpt))
+
+                            // Archive non-sleep documents in 90-day archive or delete sleep screens
+                            if (doc.type != DocumentType.SLEEP) {
+                                documentDao.markArchived(doc.id, System.currentTimeMillis(), excerpt)
+                            } else {
+                                documentDao.delete(doc)
                             }
-                            localFile.delete()
+                            deletedCount++
                         }
-                        documentDao.markSynced(doc.id)
-                        uploadedCount++
-                    } else {
-                        documentDao.updateSyncStatus(doc.id, SyncStatus.FAILED, context.getString(R.string.sync_error_upload_failed))
                     }
+
+                    // 3. Handle Pending Uploads (New articles, books, texts)
+                    _syncStatusText.value = context.getString(R.string.sync_status_uploading_files)
+
+                    // Ensure any ACSM files are routed to "/" (root) for Protected Content plugin
+                    val allAcsm = documentDao.getAcsmDocumentsNeedingRootPath()
+                    for (acsm in allAcsm) {
+                        documentDao.update(acsm.copy(remotePath = "/${acsm.fileName}", syncStatus = SyncStatus.PENDING_UPLOAD))
+                    }
+
+                    val pendingUploads = documentDao.getPendingUploads()
+                    var uploadedCount = 0
+                    for (doc in pendingUploads) {
+                        if (doc.localPath.isBlank()) {
+                            continue
+                        }
+                        val localFile = File(doc.localPath)
+                        if (!localFile.exists()) {
+                            if (doc.syncStatus == SyncStatus.FAILED && !doc.sourceUrl.isNullOrBlank()) {
+                                SafeLogger.w(tag, "Local file not found for failed document; keeping URL for retry")
+                                continue
+                            }
+                            SafeLogger.w(tag, "Local file not found for upload: ${SafeLogger.redactPath(doc.localPath)}. Removing orphaned document record.")
+                            documentDao.delete(doc)
+                            continue
+                        }
+
+                        val targetPath = if (doc.fileName.endsWith(".acsm", true)) "/${doc.fileName}" else doc.remotePath
+                        val targetParent = targetPath.substringBeforeLast('/', "")
+                        if (targetParent.isNotBlank()) {
+                            ensureRemotePathHierarchy(targetParent, currentBaseUrl)
+                        }
+                        _syncStatusText.value = context.getString(R.string.sync_status_sending_file, doc.fileName)
+                        _uploadProgressByDocId.update { it + (doc.id to 0f) }
+                        var lastReportedProgress = 0f
+                        val progressLock = Any()
+                        val success = webDavClient.uploadFile(localFile, targetPath) { progress ->
+                            val clamped = progress.coerceIn(0f, 1f)
+                            val shouldEmit = synchronized(progressLock) {
+                                when {
+                                    // Reset progress tracking if upload fell back to another transport (e.g. WS -> HTTP/WebDAV)
+                                    clamped < lastReportedProgress - 0.05f -> {
+                                        lastReportedProgress = clamped
+                                        true
+                                    }
+                                    clamped - lastReportedProgress >= 0.02f || (clamped >= 0.99f && clamped > lastReportedProgress) -> {
+                                        lastReportedProgress = clamped
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            }
+                            if (shouldEmit) {
+                                _uploadProgressByDocId.update { it + (doc.id to clamped) }
+                            }
+                        }
+                        _uploadProgressByDocId.update { it - doc.id }
+                        if (success) {
+                            val obsoleteRemotePath = doc.pendingDeleteRemotePath
+                            if (!obsoleteRemotePath.isNullOrBlank() && obsoleteRemotePath != targetPath) {
+                                try {
+                                    webDavClient.deleteFile(obsoleteRemotePath)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {}
+                            }
+                            if (deleteLocalAfterSync() && localFile.exists()) {
+                                val cachedExcerpt = doc.excerpt?.takeIf { it.isNotBlank() } ?: try {
+                                    if (doc.type != DocumentType.SLEEP) {
+                                        DocumentPreviewReader.readPreviewText(doc).take(300).takeIf { it.isNotBlank() }
+                                    } else null
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (cachedExcerpt != null && doc.excerpt.isNullOrBlank()) {
+                                    documentDao.updateExcerptIfBlank(doc.id, cachedExcerpt)
+                                }
+                                localFile.delete()
+                            }
+                            val updatedRows = documentDao.markSyncedIfPendingUpload(
+                                id = doc.id,
+                                remotePath = targetPath
+                            )
+                            if (updatedRows > 0) {
+                                uploadedCount++
+                            } else {
+                                // Document was deleted or modified concurrently during upload; remove orphan on reader if deleted
+                                val latest = documentDao.getById(doc.id)
+                                if (latest == null || latest.syncStatus == SyncStatus.PENDING_DELETE || latest.syncStatus == SyncStatus.ARCHIVED) {
+                                    try {
+                                        webDavClient.deleteFile(targetPath)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                        } else {
+                            failedUploadCount++
+                            documentDao.updateSyncStatus(doc.id, SyncStatus.FAILED, context.getString(R.string.sync_error_upload_failed))
+                        }
+                    }
+
+                    // 4. Reconcile Read Folder (Detect read articles moved to /read on CrossPoint)
+                    _syncStatusText.value = context.getString(R.string.sync_status_checking_read)
+                    val readCleanedCount = reconcileReadArticles()
+                    deletedCount += readCleanedCount
+
+                    // 5. Reconcile Hidden Sync Manifest (/crosssend/.crosssend-sync.json)
+                    _syncStatusText.value = context.getString(R.string.sync_status_syncing_manifest)
+                    val (manifestUploaded, manifestDeleted) = reconcileSyncManifest()
+                    uploadedCount += manifestUploaded
+                    deletedCount += manifestDeleted
+
+                    totalUploadedCount += uploadedCount
+                    totalDeletedCount += deletedCount
                 }
 
-                // 4. Reconcile Read Folder (Detect read articles moved to /read on CrossPoint)
-                _syncStatusText.value = context.getString(R.string.sync_status_checking_read)
-                val readCleanedCount = reconcileReadArticles()
-                deletedCount += readCleanedCount
-
-                // 5. Reconcile Hidden Sync Manifest (/crosssend/.crosssend-sync.json)
-                _syncStatusText.value = context.getString(R.string.sync_status_syncing_manifest)
-                val (manifestUploaded, manifestDeleted) = reconcileSyncManifest()
-                uploadedCount += manifestUploaded
-                deletedCount += manifestDeleted
-
-                totalUploadedCount += uploadedCount
-                totalDeletedCount += deletedCount
-
-                keepGoing = synchronized(queueLock) {
-                    if (pendingResync) {
-                        pendingResync = false
-                        true
-                    } else {
-                        pendingResync = false
-                        isSyncRunning = false
-                        false
+                when {
+                    terminalError != null -> terminalError
+                    failedUploadCount > 0 -> {
+                        val errMsg = context.getString(R.string.sync_error_upload_failed)
+                        _syncStatusText.value = errMsg
+                        SyncResult.Error(errMsg)
+                    }
+                    else -> {
+                        _lastSyncTimestamp.value = System.currentTimeMillis()
+                        _syncStatusText.value = context.getString(R.string.sync_status_completed)
+                        SyncResult.Success(totalUploadedCount, totalDeletedCount)
                     }
                 }
-            }
-
-            terminalError ?: run {
-                _lastSyncTimestamp.value = System.currentTimeMillis()
-                _syncStatusText.value = context.getString(R.string.sync_status_completed)
-                SyncResult.Success(totalUploadedCount, totalDeletedCount)
-            }
-        } catch (e: Exception) {
-            SafeLogger.e(tag, "Sync failed with exception", e)
-            val msg = SafeLogger.sanitizeMessage(e.message).ifBlank { context.getString(R.string.sync_error_unknown) }
-            _syncStatusText.value = context.getString(R.string.proc_error_prefix, msg)
-            SyncResult.Error(msg)
-        } finally {
-            _uploadProgressByDocId.value = emptyMap()
-            _isSyncing.value = false
-            synchronized(queueLock) {
-                isSyncRunning = false
-                pendingResync = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                SafeLogger.e(tag, "Sync failed with exception", e)
+                val msg = SafeLogger.sanitizeMessage(e.message).ifBlank { context.getString(R.string.sync_error_unknown) }
+                _syncStatusText.value = context.getString(R.string.proc_error_prefix, msg)
+                SyncResult.Error(msg)
+            } finally {
+                _uploadProgressByDocId.update { emptyMap() }
+                _isSyncing.value = false
             }
         }
     }
@@ -270,9 +296,9 @@ class SyncManager(
      * the CrossPoint reader SD card and the local app library.
      */
     private suspend fun reconcileReadArticles(): Int {
+        // CrossPoint SD cards use case-insensitive FAT32; check /read once to avoid duplicate scans
         val readFolders = listOf(
             "/read",
-            "/Read",
             "/crosssend/read",
             "/crosssend/articles/read"
         )
@@ -320,7 +346,7 @@ class SyncManager(
                         documentDao.markArchived(doc.id, System.currentTimeMillis(), excerpt)
                         cleanedCount++
                     } else {
-                        SafeLogger.w(tag, "Failed to delete remote read article in $folder; skipping local archive.")
+                        SafeLogger.w(tag, "Failed to delete remote read article in ${SafeLogger.redactPath(folder)}; skipping local archive.")
                     }
                 }
             }
@@ -340,12 +366,19 @@ class SyncManager(
             val rawJson = webDavClient.readTextFile(SyncManifestCodec.REMOTE_MANIFEST_PATH)
             val remoteManifest = rawJson?.let { SyncManifestCodec.parse(it) }
 
+            val initialDocs = documentDao.getAllDocuments()
+            var localDocsDirty = false
             if (remoteManifest != null && remoteManifest.entries.isNotEmpty()) {
-                val localDocs = documentDao.getAllDocuments()
-                val existingRemoteArticleNames = webDavClient.listDirectory("/crosssend/articles")
-                    .filter { !it.isDirectory }
-                    .map { it.name }
-                    .toSet()
+                val localDocs = initialDocs
+                val bySourceUrl = HashMap<String, DocumentEntity>(localDocs.size)
+                val byRemotePath = HashMap<String, DocumentEntity>(localDocs.size)
+                val byLowerFileName = HashMap<String, DocumentEntity>(localDocs.size)
+                for (doc in localDocs) {
+                    doc.sourceUrl?.let { bySourceUrl.putIfAbsent(it, doc) }
+                    if (doc.remotePath.isNotBlank()) byRemotePath.putIfAbsent(doc.remotePath, doc)
+                    if (doc.fileName.isNotBlank()) byLowerFileName.putIfAbsent(doc.fileName.lowercase(Locale.ROOT), doc)
+                }
+                var existingRemoteArticleNames: Set<String>? = null
                 val resolvedWifiManager = wifiManager
                     ?: (context.applicationContext as? com.crosssend.app.CrossSendApp)?.wifiManager
                 val isHotspotOffline = resolvedWifiManager != null && run {
@@ -356,13 +389,12 @@ class SyncManager(
                     onHotspot && resolvedWifiManager.getInternetNetwork() == null
                 }
 
+                var manifestAutoFetchedCount = 0
+                val maxAutoFetchPerSync = 15
                 for (entry in remoteManifest.entries) {
-                    val localDoc = entry.sourceUrl?.let { url ->
-                        localDocs.firstOrNull { it.sourceUrl == url }
-                    } ?: localDocs.firstOrNull { doc ->
-                        (entry.remotePath.isNotBlank() && doc.remotePath == entry.remotePath) ||
-                            (entry.fileName.isNotBlank() && doc.fileName.equals(entry.fileName, ignoreCase = true))
-                    }
+                    val localDoc = entry.sourceUrl?.let { bySourceUrl[it] }
+                        ?: entry.remotePath.takeIf { it.isNotBlank() }?.let { byRemotePath[it] }
+                        ?: entry.fileName.takeIf { it.isNotBlank() }?.let { byLowerFileName[it.lowercase(Locale.ROOT)] }
 
                     when (entry.status) {
                         SyncManifestStatus.ARCHIVED -> {
@@ -370,6 +402,7 @@ class SyncManager(
                                 localDoc.syncStatus != SyncStatus.ARCHIVED &&
                                 localDoc.syncStatus != SyncStatus.PENDING_DELETE &&
                                 localDoc.syncStatus != SyncStatus.PENDING_UPLOAD &&
+                                localDoc.syncStatus != SyncStatus.PROCESSING &&
                                 entry.updatedAt >= localDoc.createdAt
                             ) {
                                 val localFile = File(localDoc.localPath)
@@ -381,9 +414,12 @@ class SyncManager(
                                     archivedAt = entry.updatedAt,
                                     excerpt = localDoc.excerpt ?: entry.excerpt
                                 )
+                                localDocsDirty = true
                                 if (localDoc.remotePath.isNotBlank()) {
                                     try {
                                         webDavClient.deleteFile(localDoc.remotePath)
+                                    } catch (e: CancellationException) {
+                                        throw e
                                     } catch (_: Exception) {}
                                 }
                                 manifestDeleted++
@@ -392,17 +428,27 @@ class SyncManager(
 
                         SyncManifestStatus.ACTIVE -> {
                             val remoteUrl = entry.sourceUrl
-                            if (localDoc == null &&
+                            val allowManifestAutoFetch = try {
+                                com.crosssend.app.CrossSendApp.instance.settingsRepository.settings.value.autoFetchManifestArticles
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (allowManifestAutoFetch &&
+                                manifestAutoFetchedCount < maxAutoFetchPerSync &&
+                                localDoc == null &&
                                 remoteUrl != null &&
-                                remoteUrl.startsWith("https://", ignoreCase = true) &&
+                                com.crosssend.app.converter.EInkImageOptimizer.isSafeHttpsExternalUrl(remoteUrl) &&
                                 onFetchRemoteArticle != null
                             ) {
                                 if (isHotspotOffline) {
                                     SafeLogger.d(tag, "Skipping remote fetch for ${SafeLogger.redactUrl(remoteUrl)} during offline hotspot sync")
                                     continue
                                 }
+                                manifestAutoFetchedCount++
                                 val fetched = try {
                                     onFetchRemoteArticle.invoke(entry)
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     SafeLogger.w(tag, "Failed to fetch remote manifest article ${SafeLogger.redactUrl(remoteUrl)}", e)
                                     false
@@ -410,12 +456,20 @@ class SyncManager(
                                 if (fetched) {
                                     val createdDoc = documentDao.findBySourceUrl(remoteUrl)
                                     if (createdDoc != null) {
+                                        localDocsDirty = true
+                                        val remoteNames = existingRemoteArticleNames
+                                            ?: webDavClient.listDirectory("/crosssend/articles")
+                                                .filter { !it.isDirectory }
+                                                .map { it.name }
+                                                .toSet()
+                                                .also { existingRemoteArticleNames = it }
                                         val alreadyOnReader = (entry.fileName.isNotBlank() &&
-                                            existingRemoteArticleNames.any { it.equals(entry.fileName, ignoreCase = true) }) ||
-                                            existingRemoteArticleNames.any { it.equals(createdDoc.fileName, ignoreCase = true) }
+                                            remoteNames.any { it.equals(entry.fileName, ignoreCase = true) }) ||
+                                            remoteNames.any { it.equals(createdDoc.fileName, ignoreCase = true) }
 
                                         if (alreadyOnReader) {
-                                            val resolvedRemotePath = entry.remotePath.ifBlank { createdDoc.remotePath }
+                                            val candidateRemote = entry.remotePath.takeIf { it.isNotBlank() && it != "/" }
+                                            val resolvedRemotePath = candidateRemote ?: createdDoc.remotePath
                                             documentDao.update(
                                                 createdDoc.copy(
                                                     remotePath = resolvedRemotePath,
@@ -438,7 +492,7 @@ class SyncManager(
                 }
             }
 
-            val refreshedLocalEntries = documentDao.getAllDocuments()
+            val refreshedLocalEntries = (if (localDocsDirty) documentDao.getAllDocuments() else initialDocs)
                 .mapNotNull { SyncManifestCodec.fromDocumentEntity(it) }
             val remoteEntries = remoteManifest?.entries.orEmpty()
             val mergedEntries = SyncManifestCodec.mergeEntries(refreshedLocalEntries, remoteEntries)
@@ -454,6 +508,8 @@ class SyncManager(
                     SyncManifestCodec.toJson(nextManifest)
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             SafeLogger.w(tag, "Manifest reconciliation failed", e)
         }

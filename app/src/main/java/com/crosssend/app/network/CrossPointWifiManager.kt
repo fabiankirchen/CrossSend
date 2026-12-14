@@ -15,6 +15,7 @@ import android.os.PatternMatcher
 import androidx.core.content.edit
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -54,6 +58,14 @@ sealed class WifiConnectionState {
     data class Error(val message: String) : WifiConnectionState()
 }
 
+data class DiscoveredReaderCandidate(
+    val baseUrl: String,
+    val displayName: String,
+    val firmwareVersion: String? = null,
+    val hardwareMac: String? = null,
+    val wsPort: Int? = null
+)
+
 class CrossPointWifiManager(
     private val context: Context
 ) {
@@ -61,7 +73,9 @@ class CrossPointWifiManager(
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
+    @Volatile
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
     private var boundNetwork: Network? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -77,8 +91,24 @@ class CrossPointWifiManager(
     private var lastResumeDiscoveryMs: Long = 0L
     @Volatile
     private var resumeProbeJob: Job? = null
+    @Volatile
+    private var discoveryJob: Job? = null
+    @Volatile
+    private var isAppInForeground: Boolean = false
     private val unreachableProbeInFlight = AtomicBoolean(false)
     private val activeTransferCount = AtomicInteger(0)
+
+    private val discoveredStatusCache = ConcurrentHashMap<String, DiscoveredReaderCandidate>()
+    private val discoveredWsPorts = ConcurrentHashMap<String, Int>()
+    private val _pendingDiscoveredReader = MutableStateFlow<DiscoveredReaderCandidate?>(null)
+    val pendingDiscoveredReader: StateFlow<DiscoveredReaderCandidate?> = _pendingDiscoveredReader.asStateFlow()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (!inForeground && !isTransferInProgress()) {
+            stopReachabilityWatchdog()
+        }
+    }
 
     fun onTransferStarted() {
         activeTransferCount.incrementAndGet()
@@ -103,10 +133,30 @@ class CrossPointWifiManager(
         return activeTransferCount.get() > 0 || syncActive
     }
 
-    private val probeBaseClient: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
+    val localDeviceBaseClient: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 4
+            maxRequestsPerHost = 2
+        })
+        .connectionPool(okhttp3.ConnectionPool(2, 15, TimeUnit.SECONDS))
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns())
+        .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+        .addNetworkInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+        .build()
+
+    private val probeBaseClient: okhttp3.OkHttpClient = localDeviceBaseClient.newBuilder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 2
+        })
         .connectTimeout(WATCHDOG_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(WATCHDOG_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
         .build()
 
     private val internetBaseClient: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
@@ -114,14 +164,15 @@ class CrossPointWifiManager(
         .readTimeout(15, TimeUnit.SECONDS)
         .dns(com.crosssend.app.converter.EInkImageOptimizer.ssrfSafeDns)
         .addInterceptor(com.crosssend.app.converter.EInkImageOptimizer.httpsOnlyInterceptor)
+        .addInterceptor(com.crosssend.app.converter.EInkImageOptimizer.ssrfSafeInterceptor)
         .addNetworkInterceptor(com.crosssend.app.converter.EInkImageOptimizer.httpsOnlyInterceptor)
+        .addNetworkInterceptor(com.crosssend.app.converter.EInkImageOptimizer.ssrfSafeInterceptor)
         .build()
 
     private data class SafeInternetClientKey(
         val connectTimeoutSeconds: Long,
         val readTimeoutSeconds: Long,
-        val followRedirects: Boolean,
-        val extraNetworkInterceptor: okhttp3.Interceptor?
+        val followRedirects: Boolean
     )
 
     private val internetClientLock = Any()
@@ -155,6 +206,7 @@ class CrossPointWifiManager(
         override fun onLost(network: Network) {
             super.onLost(network)
             internetNetworks.remove(network)
+            internetBaseClient.connectionPool.evictAll()
         }
     }
 
@@ -253,7 +305,7 @@ class CrossPointWifiManager(
             .getString("lan_base_url", "http://crosspoint.local") ?: "http://crosspoint.local"
     }
 
-    fun setLanBaseUrl(url: String): Boolean {
+    fun setLanBaseUrl(url: String, markTrusted: Boolean = false): Boolean {
         if (url.isBlank()) {
             context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
                 .edit {
@@ -270,7 +322,96 @@ class CrossPointWifiManager(
             .edit {
                 putString("lan_base_url", normalized)
             }
+        if (markTrusted) {
+            markLanReaderIdentityTrusted(baseUrl = normalized, hardwareMac = null)
+        }
         return true
+    }
+
+    private fun getTrustedLanIdentities(): Set<String> {
+        return context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+            .getStringSet(PREF_TRUSTED_LAN_IDENTITIES, emptySet())
+            .orEmpty()
+    }
+
+    internal fun isActiveApEndpoint(baseUrl: String): Boolean {
+        if (boundNetwork == null) return false
+        return isApGatewayHost(baseUrl)
+    }
+
+    internal fun isApGatewayHost(baseUrl: String): Boolean {
+        val trimmed = baseUrl.trim()
+        val withScheme = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+        val host = try {
+            java.net.URI(withScheme).host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]")
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        return octets[0] == 192 && octets[1] == 168 && octets[2] == 4 && octets[3] in 1..254
+    }
+
+    fun markLanReaderIdentityTrusted(baseUrl: String? = null, hardwareMac: String? = null) {
+        val prefs = context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+        val updated = prefs.getStringSet(PREF_TRUSTED_LAN_IDENTITIES, emptySet()).orEmpty().toMutableSet()
+        val cleanUrl = baseUrl?.trim()?.trimEnd('/')?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        val cleanMac = hardwareMac?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        if (cleanUrl != null && cleanMac != null) {
+            // Pin (url -> mac) pair and drop any prior MAC binding for this URL
+            updated.removeAll { it.startsWith("bind:$cleanUrl|") }
+            updated.add("bind:$cleanUrl|$cleanMac")
+            updated.remove("url:$cleanUrl")
+        } else if (cleanUrl != null) {
+            updated.add("url:$cleanUrl")
+        }
+        if (updated.isNotEmpty()) {
+            prefs.edit { putStringSet(PREF_TRUSTED_LAN_IDENTITIES, updated) }
+        }
+    }
+
+    fun isTrustedReader(baseUrl: String, hardwareMac: String? = null): Boolean {
+        val cleanUrl = baseUrl.trim().trimEnd('/').lowercase(Locale.ROOT)
+        if (isActiveApEndpoint(cleanUrl)) return true
+        val cached = discoveredStatusCache[baseUrl.trim().trimEnd('/')]
+        val effectiveMac = (hardwareMac ?: cached?.hardwareMac)?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        val trusted = getTrustedLanIdentities()
+        val pinnedForUrl = trusted.filter { it.startsWith("bind:$cleanUrl|") }
+        if (pinnedForUrl.isNotEmpty()) {
+            // Require exact MAC match whenever a MAC was previously pinned for this URL
+            return effectiveMac != null && "bind:$cleanUrl|$effectiveMac" in pinnedForUrl
+        }
+        if ("url:$cleanUrl" in trusted) {
+            return true
+        }
+        return false
+    }
+
+    fun trustAndConnectDiscoveredReader(candidate: DiscoveredReaderCandidate, webDavClient: WebDavClient) {
+        markLanReaderIdentityTrusted(baseUrl = candidate.baseUrl, hardwareMac = candidate.hardwareMac)
+        _pendingDiscoveredReader.value = null
+        applyDetectedConnection(candidate.baseUrl, webDavClient, forceTrust = true)
+    }
+
+    fun dismissDiscoveredReader() {
+        _pendingDiscoveredReader.value = null
+    }
+
+    fun getDiscoveredWsPort(baseUrl: String): Int? {
+        val clean = baseUrl.trim().trimEnd('/')
+        return discoveredWsPorts[clean] ?: try {
+            val uri = java.net.URI(clean)
+            val origin = buildString {
+                append(uri.scheme ?: "http")
+                append("://")
+                append(uri.host ?: return null)
+                if (uri.port != -1) append(":${uri.port}")
+            }
+            discoveredWsPorts[origin]
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
@@ -297,20 +438,15 @@ class CrossPointWifiManager(
         // Release any existing connection first
         disconnectFromAp()
 
-        val savedModel = context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
-            .getString("device_model", null)
+        val savedFamily = context.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
+            .getString("firmware_family", null)
         val candidatePrefix = when {
             ssid != "Cross" && ssid.isNotBlank() -> ssid
-            savedModel?.contains("PICCO", ignoreCase = true) == true || savedModel?.contains("PICO", ignoreCase = true) == true -> "Picco"
-            savedModel?.contains("BOOX", ignoreCase = true) == true -> "BOOX"
-            savedModel?.contains("EEGOREAD", ignoreCase = true) == true -> "EEGOREAD"
-            savedModel?.contains("MURPHY", ignoreCase = true) == true || savedModel?.contains("M4", ignoreCase = true) == true -> "Murphy"
-            savedModel?.contains("CROSSINK", ignoreCase = true) == true -> "CrossInk"
-            savedModel?.contains("PAPYRIX", ignoreCase = true) == true -> "PapyriX"
-            savedModel?.contains("CROSSMUX", ignoreCase = true) == true -> "CrossMux"
-            savedModel?.contains("SNAPIX", ignoreCase = true) == true -> "Snapix"
-            savedModel?.contains("INX", ignoreCase = true) == true -> "INX"
-            savedModel?.contains("XTEINK", ignoreCase = true) == true || savedModel?.contains("X3", ignoreCase = true) == true || savedModel?.contains("X4", ignoreCase = true) == true -> "Xteink"
+            savedFamily?.equals("CrossInk", ignoreCase = true) == true -> "CrossInk"
+            savedFamily?.equals("PapyriX", ignoreCase = true) == true -> "PapyriX"
+            savedFamily?.equals("CrossMux", ignoreCase = true) == true -> "CrossMux"
+            savedFamily?.equals("Snapix", ignoreCase = true) == true -> "Snapix"
+            savedFamily?.equals("INX", ignoreCase = true) == true -> "INX"
             else -> "Cross"
         }
         val effectiveSsid = candidatePrefix.trim().ifBlank { "Cross" }
@@ -378,7 +514,7 @@ class CrossPointWifiManager(
         } catch (e: Exception) {
             SafeLogger.e(tag, "Failed to request CrossPoint AP network", e)
             stopReachabilityWatchdog()
-            _connectionState.value = WifiConnectionState.Error(e.message ?: context.getString(com.crosssend.app.R.string.wifi_error_connection))
+            _connectionState.value = WifiConnectionState.Error(context.getString(com.crosssend.app.R.string.wifi_error_connection))
         }
     }
 
@@ -386,6 +522,8 @@ class CrossPointWifiManager(
      * Cancels any active connection attempt (Hotspot or LAN discovery) and resets to Disconnected.
      */
     fun cancelConnectionAttempt() {
+        discoveryJob?.cancel()
+        discoveryJob = null
         disconnectFromAp()
     }
 
@@ -478,17 +616,98 @@ class CrossPointWifiManager(
         return fallbackInternet
     }
 
+    private fun resolveExplicitApBypassNetwork(): Network? {
+        if (boundNetwork == null && getApNetwork() == null) {
+            return null
+        }
+        val cm = connectivityManager
+        val active = cm.activeNetwork
+        var activeVpnPresent = false
+        var validatedVpnNetwork: Network? = null
+        var nonVpnActiveCandidate: Network? = null
+
+        if (active != null && active != boundNetwork) {
+            val caps = cm.getNetworkCapabilities(active) ?: internetNetworks[active]
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    activeVpnPresent = true
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    ) {
+                        validatedVpnNetwork = active
+                    }
+                } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                ) {
+                    nonVpnActiveCandidate = active
+                }
+            }
+        }
+
+        // Scan all tracked networks for TRANSPORT_VPN before allowing any non-VPN bypass.
+        for ((net, cachedCaps) in internetNetworks) {
+            if (net == boundNetwork) continue
+            val caps = cm.getNetworkCapabilities(net) ?: cachedCaps
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                activeVpnPresent = true
+                if (validatedVpnNetwork == null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                ) {
+                    validatedVpnNetwork = net
+                }
+            }
+        }
+
+        if (validatedVpnNetwork != null) {
+            return validatedVpnNetwork
+        }
+
+        // Never silently bypass an active VPN unless the user explicitly opted in
+        val allowBypass = try {
+            CrossSendApp.instance.settingsRepository.settings.value.allowVpnBypassInApMode
+        } catch (_: Exception) {
+            false
+        }
+        if (activeVpnPresent && !allowBypass) {
+            return null
+        }
+
+        if (nonVpnActiveCandidate != null) {
+            return nonVpnActiveCandidate
+        }
+
+        var fallbackInternet: Network? = null
+        for ((net, cachedCaps) in internetNetworks) {
+            if (net == boundNetwork) continue
+            val caps = cm.getNetworkCapabilities(net) ?: cachedCaps
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    return net
+                }
+                if (fallbackInternet == null) {
+                    fallbackInternet = net
+                }
+            }
+        }
+        return fallbackInternet
+    }
+
     /**
      * Returns a cached OkHttpClient explicitly bound to the phone's internet network (Cellular/WAN)
-     * when available, sharing the ConnectionPool and Dispatcher of [internetBaseClient].
+     * when connected to the offline reader AP, sharing the ConnectionPool and Dispatcher of [internetBaseClient].
      */
     fun getInternetOkHttpClient(timeoutSeconds: Long = 15): okhttp3.OkHttpClient {
-        val internetNet = getInternetNetwork()
+        val internetNet = resolveExplicitApBypassNetwork()
         synchronized(internetClientLock) {
             if (internetNet != cachedInternetNetwork) {
                 cachedInternetClients.clear()
                 cachedSafeInternetClients.clear()
                 cachedInternetNetwork = internetNet
+                internetBaseClient.connectionPool.evictAll()
             }
             if (internetNet == null && timeoutSeconds == 15L) {
                 return internetBaseClient
@@ -501,7 +720,7 @@ class CrossPointWifiManager(
 
     /**
      * Returns a cached SSRF-hardened, HTTPS-only OkHttpClient bound to the phone's internet network
-     * when available, sharing the ConnectionPool and Dispatcher of [internetBaseClient].
+     * when connected to the offline reader AP, sharing the ConnectionPool and Dispatcher of [internetBaseClient].
      */
     fun getSafeInternetClient(
         connectTimeoutSeconds: Long = 15,
@@ -509,20 +728,20 @@ class CrossPointWifiManager(
         followRedirects: Boolean = true,
         extraNetworkInterceptor: okhttp3.Interceptor? = null
     ): okhttp3.OkHttpClient {
-        val internetNet = getInternetNetwork()
+        val internetNet = resolveExplicitApBypassNetwork()
         val key = SafeInternetClientKey(
             connectTimeoutSeconds = connectTimeoutSeconds,
             readTimeoutSeconds = readTimeoutSeconds,
-            followRedirects = followRedirects,
-            extraNetworkInterceptor = extraNetworkInterceptor
+            followRedirects = followRedirects
         )
-        synchronized(internetClientLock) {
+        val cachedBase = synchronized(internetClientLock) {
             if (internetNet != cachedInternetNetwork) {
                 cachedInternetClients.clear()
                 cachedSafeInternetClients.clear()
                 cachedInternetNetwork = internetNet
+                internetBaseClient.connectionPool.evictAll()
             }
-            return cachedSafeInternetClients.getOrPut(key) {
+            cachedSafeInternetClients.getOrPut(key) {
                 val baseClient = if (internetNet == null && connectTimeoutSeconds == 15L) {
                     internetBaseClient
                 } else {
@@ -535,15 +754,15 @@ class CrossPointWifiManager(
                     .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
                     .followRedirects(followRedirects)
                     .followSslRedirects(followRedirects)
-                    .addInterceptor(com.crosssend.app.converter.EInkImageOptimizer.ssrfSafeInterceptor)
-                    .addNetworkInterceptor(com.crosssend.app.converter.EInkImageOptimizer.ssrfSafeInterceptor)
-                    .apply {
-                        if (extraNetworkInterceptor != null) {
-                            addNetworkInterceptor(extraNetworkInterceptor)
-                        }
-                    }
                     .build()
             }
+        }
+        return if (extraNetworkInterceptor != null) {
+            cachedBase.newBuilder()
+                .addNetworkInterceptor(extraNetworkInterceptor)
+                .build()
+        } else {
+            cachedBase
         }
     }
 
@@ -553,7 +772,7 @@ class CrossPointWifiManager(
      * and strict HTTPS enforcement for external internet traffic.
      */
     fun getInternetOkHttpClientBuilder(timeoutSeconds: Long = 15): okhttp3.OkHttpClient.Builder {
-        return buildInternetOkHttpClientBuilder(timeoutSeconds, getInternetNetwork())
+        return buildInternetOkHttpClientBuilder(timeoutSeconds, resolveExplicitApBypassNetwork())
     }
 
     private fun buildInternetOkHttpClientBuilder(
@@ -572,6 +791,45 @@ class CrossPointWifiManager(
             }))
         }
         return builder
+    }
+
+    fun applyDetectedConnection(
+        detectedUrl: String,
+        webDavClient: WebDavClient,
+        forceTrust: Boolean = false
+    ): Boolean {
+        val cleanUrl = detectedUrl.trim().trimEnd('/')
+        if (isActiveApEndpoint(cleanUrl)) {
+            discoveredWsPorts[cleanUrl]?.let { webDavClient.setWebSocketPort(cleanUrl, it) }
+            webDavClient.updateBaseUrl(cleanUrl)
+            setConnectedToHotspot(cleanUrl.substringAfter("://").substringBefore('/'))
+            _pendingDiscoveredReader.value = null
+            return true
+        }
+        val cached = discoveredStatusCache[cleanUrl]
+        if (!forceTrust && !isTrustedReader(cleanUrl, cached?.hardwareMac)) {
+            val candidate = cached ?: DiscoveredReaderCandidate(
+                baseUrl = cleanUrl,
+                displayName = cleanUrl.removePrefix("http://").removePrefix("https://"),
+                firmwareVersion = null,
+                hardwareMac = null,
+                wsPort = discoveredWsPorts[cleanUrl]
+            )
+            SafeLogger.w(tag, "Untrusted LAN reader discovered at ${SafeLogger.redactUrl(cleanUrl)}; awaiting user confirmation")
+            _pendingDiscoveredReader.value = candidate
+            return false
+        }
+        if (forceTrust) {
+            markLanReaderIdentityTrusted(baseUrl = cleanUrl, hardwareMac = cached?.hardwareMac)
+        }
+        _pendingDiscoveredReader.value = null
+        if (boundNetwork != null || activeCallback != null) {
+            disconnectFromAp()
+        }
+        discoveredWsPorts[cleanUrl]?.let { webDavClient.setWebSocketPort(cleanUrl, it) }
+        webDavClient.updateBaseUrl(cleanUrl)
+        setConnectedOnLan(cleanUrl)
+        return true
     }
 
     /**
@@ -626,6 +884,14 @@ class CrossPointWifiManager(
                 var consecutiveFailures = 0
                 while (isActive) {
                     delay(WATCHDOG_INTERVAL_MS)
+                    if (!isAppInForeground || isTransferInProgress() || System.currentTimeMillis() - lastSuccessfulContactMs < WATCHDOG_INTERVAL_MS) {
+                        consecutiveFailures = 0
+                        if (!isAppInForeground && !isTransferInProgress()) {
+                            break
+                        }
+                        continue
+                    }
+
                     val state = _connectionState.value
                     val (targetUrl, apNet) = when (state) {
                         is WifiConnectionState.ConnectedToCrossPointAp -> "http://${state.ip}" to getApNetwork()
@@ -634,11 +900,6 @@ class CrossPointWifiManager(
                             normalizeHttpUrl(state.ip) to net
                         }
                         else -> break
-                    }
-
-                    if (isTransferInProgress() || System.currentTimeMillis() - lastSuccessfulContactMs < WATCHDOG_INTERVAL_MS) {
-                        consecutiveFailures = 0
-                        continue
                     }
 
                     if (state is WifiConnectionState.ConnectedToCrossPointAp && apNet == null && !isPhoneOnHotspotSubnet()) {
@@ -749,7 +1010,7 @@ class CrossPointWifiManager(
                     transitionToDisconnected(current)
                     return@launch
                 }
-                val reachable = probeStatusEndpoint(targetUrl, apNet, WATCHDOG_PROBE_TIMEOUT_MS)
+                val reachable = probeStatusWithRetry(targetUrl, apNet, WATCHDOG_PROBE_TIMEOUT_MS)
                 if (reachable) {
                     lastSuccessfulContactMs = System.currentTimeMillis()
                 } else if (!isTransferInProgress() && System.currentTimeMillis() - lastSuccessfulContactMs >= UNREACHABLE_GRACE_MS) {
@@ -788,7 +1049,7 @@ class CrossPointWifiManager(
                     transitionToDisconnected(current)
                     return@launch
                 }
-                val reachable = probeStatusEndpoint(targetUrl, apNet, WATCHDOG_PROBE_TIMEOUT_MS)
+                val reachable = probeStatusWithRetry(targetUrl, apNet, WATCHDOG_PROBE_TIMEOUT_MS)
                 if (reachable) {
                     lastSuccessfulContactMs = System.currentTimeMillis()
                     startReachabilityWatchdogIfIdle()
@@ -819,14 +1080,11 @@ class CrossPointWifiManager(
 
             val detected = directMatch ?: autoDetectCrossPoint(preferredUrl = lanUrl)
             if (detected != null) {
-                try {
-                    CrossSendApp.instance.webDavClient.updateBaseUrl(detected)
-                } catch (_: Exception) {}
                 if (_connectionState.value is WifiConnectionState.Disconnected) {
-                    if (detected.contains("192.168.4.1")) {
-                        setConnectedToHotspot("192.168.4.1")
-                    } else {
-                        setConnectedOnLan(detected)
+                    try {
+                        applyDetectedConnection(detected, CrossSendApp.instance.webDavClient)
+                    } catch (e: Exception) {
+                        SafeLogger.w(tag, "Failed to apply detected connection on resume", e)
                     }
                 }
             }
@@ -848,30 +1106,17 @@ class CrossPointWifiManager(
         }
         if (apNetwork != null && timeoutMs == WATCHDOG_PROBE_TIMEOUT_MS) {
             val existing = cachedApProbeClient
-            if (existing != null && apNetwork === cachedApProbeNetwork) {
+            if (existing != null && apNetwork == cachedApProbeNetwork) {
                 return existing
             }
             return synchronized(this) {
                 val current = cachedApProbeClient
-                if (current != null && apNetwork === cachedApProbeNetwork) {
+                if (current != null && apNetwork == cachedApProbeNetwork) {
                     current
                 } else {
                     val built = probeBaseClient.newBuilder()
                         .socketFactory(apNetwork.socketFactory)
-                        .dns(object : okhttp3.Dns {
-                            override fun lookup(hostname: String): List<InetAddress> {
-                                val resolved = try {
-                                    apNetwork.getAllByName(hostname).toList()
-                                } catch (_: Exception) {
-                                    InetAddress.getAllByName(hostname).toList()
-                                }
-                                val localOnly = resolved.filter { LocalDeviceHostValidator.isAllowedLocalAddress(it) }
-                                if (localOnly.isEmpty()) {
-                                    throw UnknownHostException("Blocked non-local device probe address for $hostname")
-                                }
-                                return localOnly
-                            }
-                        })
+                        .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns(apNetwork))
                         .build()
                     cachedApProbeNetwork = apNetwork
                     cachedApProbeClient = built
@@ -888,26 +1133,97 @@ class CrossPointWifiManager(
 
     private fun probeValidStatusJson(baseUrl: String, client: okhttp3.OkHttpClient): Boolean {
         return try {
-            val req = okhttp3.Request.Builder().url("$baseUrl/api/status").get().build()
+            val req = okhttp3.Request.Builder()
+                .url("$baseUrl/api/status")
+                .header("Connection", "close")
+                .get()
+                .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return false
-                val body = resp.body?.let {
-                    com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, 64L * 1024)
-                } ?: return false
-                val trimmed = body.trim()
-                if (!trimmed.startsWith("{")) return false
-                JSONObject(trimmed)
-                true
+                parseAndCacheStatusResponse(baseUrl, resp)
             }
         } catch (_: Exception) {
             false
         }
     }
 
+    private suspend fun probeValidStatusJsonSuspend(baseUrl: String, client: okhttp3.OkHttpClient): Boolean =
+        suspendCancellableCoroutine { cont ->
+            val req = okhttp3.Request.Builder()
+                .url("$baseUrl/api/status")
+                .header("Connection", "close")
+                .get()
+                .build()
+            val call = client.newCall(req)
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Exception) {}
+            }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(false))
+                    }
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    val ok = try {
+                        response.use { resp -> parseAndCacheStatusResponse(baseUrl, resp) }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(ok))
+                    }
+                }
+            })
+        }
+
+    private fun parseAndCacheStatusResponse(baseUrl: String, resp: okhttp3.Response): Boolean {
+        if (!resp.isSuccessful) return false
+        val body = resp.body?.let {
+            com.crosssend.app.converter.EInkImageOptimizer.readBoundedString(it, 64L * 1024)
+        } ?: return false
+        if (!isValidCrossPointStatusJson(body)) return false
+        try {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+            val status = CrossPointDeviceClient.parseStatusJson(body, cleanBase.substringAfter("://").substringBefore('/'))
+            val displayName = status.rawDeviceName?.takeIf { it.isNotBlank() }
+                ?: status.deviceModel?.takeIf { it.isNotBlank() }
+                ?: cleanBase.substringAfter("://")
+            discoveredStatusCache[cleanBase] = DiscoveredReaderCandidate(
+                baseUrl = cleanBase,
+                displayName = displayName,
+                firmwareVersion = status.firmwareVersion,
+                hardwareMac = status.hardwareMac,
+                wsPort = discoveredWsPorts[cleanBase]
+            )
+        } catch (_: Exception) {}
+        return true
+    }
+
     private fun probeStatusEndpoint(baseUrl: String, apNetwork: Network?, timeoutMs: Long): Boolean {
         val cleanBase = normalizeHttpUrl(baseUrl)
         if (cleanBase == "http://" || cleanBase == "https://") return false
         return probeValidStatusJson(cleanBase, getProbeClient(apNetwork, timeoutMs))
+    }
+
+    private suspend fun probeStatusWithRetry(
+        baseUrl: String,
+        apNetwork: Network?,
+        timeoutMs: Long,
+        attempts: Int = 2,
+        retryDelayMs: Long = 600L
+    ): Boolean {
+        for (attempt in 0 until attempts) {
+            if (probeStatusEndpoint(baseUrl, apNetwork, timeoutMs)) {
+                return true
+            }
+            if (attempt + 1 < attempts) {
+                delay(retryDelayMs)
+            }
+        }
+        return false
     }
 
     private fun isPhoneOnHotspotSubnet(): Boolean = try {
@@ -934,10 +1250,16 @@ class CrossPointWifiManager(
             return@withContext null
         }
 
-        val initialCandidates = (listOfNotNull(
+        val priorityCandidates = listOfNotNull(
             preferredUrl,
             getLanBaseUrl(),
-            "http://crosspoint.local",
+            "http://crosspoint.local"
+        )
+            .distinct()
+            .filter { !it.contains("192.168.4.1") }
+            .toMutableList()
+
+        val secondaryCandidates = (listOf(
             "http://picco.local",
             "http://crossink.local",
             "http://papyrix.local",
@@ -948,19 +1270,21 @@ class CrossPointWifiManager(
             "http://xteink.local",
             "http://boox.local",
             "http://eegoread.local",
-            "http://murphy.local"
+            "http://murphy.local",
+            "http://onepage.local",
+            "http://metalio.local",
+            "http://m5paper.local",
+            "http://reterminal.local"
         ) + candidateIps)
             .distinct()
-            .filter { !it.contains("192.168.4.1") }
-            .toMutableList()
+            .filter { it !in priorityCandidates && !it.contains("192.168.4.1") }
 
         val hotspotGateway = resolveHotspotGatewayIp(getApNetwork() ?: resolveActiveWifiNetwork(), "192.168.4.1")
-        if (isPhoneOnHotspotSubnet()) {
-            initialCandidates.add("http://$hotspotGateway")
+        if (isPhoneOnHotspotSubnet() || boundNetwork != null) {
+            priorityCandidates.add("http://$hotspotGateway")
         }
-        val candidates = initialCandidates.distinct()
 
-        val detectedUrl = withTimeoutOrNull(1800L) {
+        val detectedUrl = withTimeoutOrNull(3000L) {
             coroutineScope {
                 val foundDeferred = CompletableDeferred<String>()
 
@@ -968,22 +1292,35 @@ class CrossPointWifiManager(
                 val apProbeClient = getProbeClient(boundNet, 1200L)
                 val lanProbeClient = getProbeClient(null, 1200L)
 
-                val httpJobs = candidates.map { cand ->
-                    async(Dispatchers.IO) {
-                        try {
-                            val isApCandidate = cand.contains("192.168.4.")
-                            val probeClient = if (isApCandidate) apProbeClient else lanProbeClient
-                            val finalUrl = if (cand.startsWith("http")) cand else "http://$cand"
-                            val safeLocalUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl(finalUrl)
-                            if (safeLocalUrl != null && probeValidStatusJson(safeLocalUrl, probeClient)) {
-                                foundDeferred.complete(safeLocalUrl)
-                                return@async safeLocalUrl
-                            }
-                        } catch (e: SecurityException) {
-                            SafeLogger.w(tag, "LAN HTTP probe blocked by SecurityException for ${SafeLogger.redactUrl(cand)}", e)
-                        } catch (_: Exception) {}
-                        null
+                suspend fun probeCandidate(cand: String): String? {
+                    try {
+                        val isApCandidate = cand.contains("192.168.4.")
+                        val probeClient = if (isApCandidate) apProbeClient else lanProbeClient
+                        val finalUrl = if (cand.startsWith("http")) cand else "http://$cand"
+                        val safeLocalUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl(finalUrl)
+                        if (safeLocalUrl != null && probeValidStatusJsonSuspend(safeLocalUrl, probeClient)) {
+                            foundDeferred.complete(safeLocalUrl)
+                            return safeLocalUrl
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: SecurityException) {
+                        SafeLogger.w(tag, "LAN HTTP probe blocked by SecurityException for ${SafeLogger.redactUrl(cand)}", e)
+                    } catch (_: Exception) {}
+                    return null
+                }
+
+                val priorityJobs = priorityCandidates.distinct().map { cand ->
+                    async(Dispatchers.IO) { probeCandidate(cand) }
+                }
+
+                val secondaryJobsDeferred = async(Dispatchers.IO) {
+                    delay(350L)
+                    if (foundDeferred.isCompleted || !isActive) return@async null
+                    val secondaryJobs = secondaryCandidates.map { cand ->
+                        async(Dispatchers.IO) { probeCandidate(cand) }
                     }
+                    secondaryJobs.awaitAll().firstOrNull { it != null }
                 }
 
                 val nsdJob = async(Dispatchers.IO) {
@@ -991,6 +1328,8 @@ class CrossPointWifiManager(
                         discoverViaNsd(lanProbeClient)?.also { resolved ->
                             foundDeferred.complete(resolved)
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         null
                     }
@@ -1007,13 +1346,22 @@ class CrossPointWifiManager(
                             }
 
                         DatagramSocket().use { socket ->
-                            socket.broadcast = true
-                            socket.soTimeout = 1400
+                            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                                if (cause != null) {
+                                    try {
+                                        socket.close()
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            try {
+                                socket.broadcast = true
                             val data = "hello".toByteArray(Charsets.UTF_8)
 
                             val broadcastTargets = mutableSetOf<InetAddress>()
                             try {
                                 broadcastTargets.add(InetAddress.getByName("255.255.255.255"))
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Exception) {}
 
                             try {
@@ -1023,54 +1371,81 @@ class CrossPointWifiManager(
                                 if (subnets != null) {
                                     broadcastTargets.addAll(subnets)
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Exception) {}
 
                             for (target in broadcastTargets) {
                                 try {
                                     val packet = DatagramPacket(data, data.size, target, 8134)
                                     socket.send(packet)
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (_: Exception) {}
                             }
 
+                            val deadlineMs = System.currentTimeMillis() + 1400L
                             val buf = ByteArray(256)
-                            val recvPacket = DatagramPacket(buf, buf.size)
-                            socket.receive(recvPacket)
-                            val packetAddress = recvPacket.address
-                            if (packetAddress == null || !LocalDeviceHostValidator.isAllowedLocalAddress(packetAddress)) {
-                                SafeLogger.w(tag, "Ignored UDP discovery reply from non-local source address")
-                                return@async null
-                            }
+                            while (isActive) {
+                                val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
+                                if (remainingMs <= 0) break
+                                socket.soTimeout = remainingMs
+                                val recvPacket = DatagramPacket(buf, buf.size)
+                                try {
+                                    socket.receive(recvPacket)
+                                } catch (_: java.net.SocketTimeoutException) {
+                                    break
+                                }
+                                val packetAddress = recvPacket.address
+                                if (packetAddress == null || !LocalDeviceHostValidator.isAllowedLocalAddress(packetAddress)) {
+                                    SafeLogger.w(tag, "Ignored UDP discovery reply from non-local source address")
+                                    continue
+                                }
 
-                            val reply = String(recvPacket.data, 0, recvPacket.length, Charsets.UTF_8).trim()
-                            val replyLower = reply.lowercase(Locale.ROOT)
-                            val isKnownDevice = listOf(
-                                "crosspoint", "crossplay", "crossink", "crossmux", "papyrix", "snapix", "inx",
-                                "xteink", "picco", "pico", "boox", "eegoread", "m5paper", "reterminal", "murphy"
-                            ).any { replyLower.startsWith(it) }
-                            if (isKnownDevice) {
-                                val portPart = if (reply.contains(';')) reply.substringAfterLast(';').trim() else ""
-                                val validPort = portPart.toIntOrNull()?.takeIf { it in 1..65535 }
-                                val rawHost = packetAddress.hostAddress?.substringBefore('%').orEmpty()
-                                val formattedHost = if (rawHost.contains(':')) "[$rawHost]" else rawHost
-                                val port80Url = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost")
-                                if (port80Url != null) {
-                                    var verifiedUrl: String? = null
-                                    if (probeValidStatusJson(port80Url, lanProbeClient)) {
-                                        verifiedUrl = port80Url
-                                    } else if (validPort != null && validPort != 80) {
-                                        val candidateUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost:$validPort")
-                                        if (candidateUrl != null && probeValidStatusJson(candidateUrl, lanProbeClient)) {
-                                            verifiedUrl = candidateUrl
+                                val reply = String(recvPacket.data, 0, recvPacket.length, Charsets.UTF_8).trim()
+                                val replyLower = reply.lowercase(Locale.ROOT)
+                                val isKnownDevice = listOf(
+                                    "crosspoint", "crossplay", "crossink", "crossmux", "papyrix", "snapix", "inx",
+                                    "xteink", "picco", "pico", "boox", "eegoread", "m5paper", "reterminal", "murphy",
+                                    "metalio", "onepage"
+                                ).any { replyLower.startsWith(it) }
+                                if (isKnownDevice) {
+                                    val portPart = if (reply.contains(';')) reply.substringAfterLast(';').trim() else ""
+                                    val validPort = portPart.toIntOrNull()?.takeIf { it in 1..65535 }
+                                    val rawHost = packetAddress.hostAddress?.substringBefore('%').orEmpty()
+                                    val formattedHost = if (rawHost.contains(':')) "[$rawHost]" else rawHost
+                                    val port80Url = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost")
+                                    if (port80Url != null) {
+                                        var verifiedUrl: String? = null
+                                        if (probeValidStatusJsonSuspend(port80Url, lanProbeClient)) {
+                                            verifiedUrl = port80Url
+                                        } else if (validPort != null && validPort != 80 && validPort != 81) {
+                                            val candidateUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost:$validPort")
+                                            if (candidateUrl != null && probeValidStatusJsonSuspend(candidateUrl, lanProbeClient)) {
+                                                verifiedUrl = candidateUrl
+                                            }
                                         }
-                                    }
 
-                                    if (verifiedUrl != null) {
-                                        foundDeferred.complete(verifiedUrl)
-                                        return@async verifiedUrl
+                                        if (verifiedUrl != null) {
+                                            if (validPort != null) {
+                                                val cleanVerified = verifiedUrl.trim().trimEnd('/')
+                                                discoveredWsPorts[cleanVerified] = validPort
+                                                discoveredStatusCache[cleanVerified]?.let { existing ->
+                                                    discoveredStatusCache[cleanVerified] = existing.copy(wsPort = validPort)
+                                                }
+                                            }
+                                            foundDeferred.complete(verifiedUrl)
+                                            return@async verifiedUrl
+                                        }
                                     }
                                 }
                             }
+                            } finally {
+                                cancelHandle?.dispose()
+                            }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: SecurityException) {
                         SafeLogger.w(tag, "UDP discovery blocked by SecurityException", e)
                     } catch (_: Exception) {
@@ -1084,7 +1459,7 @@ class CrossPointWifiManager(
                     null
                 }
 
-                val allDeferreds = httpJobs + listOf(udpJob, nsdJob)
+                val allDeferreds = priorityJobs + listOf(secondaryJobsDeferred, udpJob, nsdJob)
 
                 select<String?> {
                     foundDeferred.onAwait { found ->
@@ -1100,15 +1475,28 @@ class CrossPointWifiManager(
         }
 
         if (detectedUrl != null) {
-            if (detectedUrl.contains("192.168.4.")) {
-                setConnectedToHotspot(detectedUrl.substringAfter("://").substringBefore('/'))
-            } else {
-                setConnectedOnLan(detectedUrl)
-            }
             SafeLogger.d(tag, "Auto-detected reader at ${SafeLogger.redactUrl(detectedUrl)}")
         }
 
         detectedUrl
+    }
+
+    private fun probeAndCompleteNsdHost(
+        hostAddr: InetAddress?,
+        port: Int,
+        probeClient: okhttp3.OkHttpClient,
+        resultDeferred: CompletableDeferred<String?>
+    ): Boolean {
+        val rawHost = hostAddr?.hostAddress?.substringBefore('%') ?: return false
+        if (!LocalDeviceHostValidator.isAllowedLocalAddress(hostAddr)) return false
+        val formattedHost = if (rawHost.contains(':')) "[$rawHost]" else rawHost
+        val portSuffix = if (port in 1..65535 && port != 80) ":$port" else ""
+        val candidateUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost$portSuffix")
+        if (candidateUrl != null && probeValidStatusJson(candidateUrl, probeClient)) {
+            resultDeferred.complete(candidateUrl)
+            return true
+        }
+        return false
     }
 
     @Suppress("DEPRECATION")
@@ -1117,66 +1505,128 @@ class CrossPointWifiManager(
             ?: return null
         val knownPrefixes = listOf(
             "crosspoint", "crossplay", "crossink", "crossmux", "papyrix", "snapix", "inx",
-            "xteink", "picco", "pico", "boox", "eegoread", "murphy"
+            "xteink", "picco", "pico", "boox", "eegoread", "murphy",
+            "m5paper", "reterminal", "metalio", "onepage"
         )
         val resultDeferred = CompletableDeferred<String?>()
-        val resolving = AtomicBoolean(false)
+        val resolvingServices = ConcurrentHashMap.newKeySet<String>()
+        val resolveMutex = Mutex()
+        val activeInfoCallbacks = java.util.concurrent.CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
+        var discoveryListener: NsdManager.DiscoveryListener? = null
 
-        val discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(serviceType: String) {}
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                resultDeferred.complete(null)
-            }
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
-
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                val lowerName = serviceInfo.serviceName.lowercase(Locale.ROOT)
-                if (knownPrefixes.none { lowerName.contains(it) }) return
-                if (!resolving.compareAndSet(false, true)) return
-                try {
-                    nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                            resolving.set(false)
+        return try {
+            withTimeoutOrNull(2500L) {
+                coroutineScope {
+                    val nsdScope = this
+                    val listener = object : NsdManager.DiscoveryListener {
+                        override fun onDiscoveryStarted(serviceType: String) {}
+                        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                            resultDeferred.complete(null)
                         }
+                        override fun onDiscoveryStopped(serviceType: String) {}
+                        override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
 
-                        override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
-                            scope.launch {
+                        override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                            val serviceName = serviceInfo.serviceName
+                            val lowerName = serviceName.lowercase(Locale.ROOT)
+                            if (knownPrefixes.none { lowerName.contains(it) }) return
+                            if (!resolvingServices.add(serviceName)) return
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                                 try {
-                                    val hostAddr = resolvedInfo.host
-                                    val rawHost = hostAddr?.hostAddress?.substringBefore('%')
-                                    if (hostAddr != null && rawHost != null && LocalDeviceHostValidator.isAllowedLocalAddress(hostAddr)) {
-                                        val formattedHost = if (rawHost.contains(':')) "[$rawHost]" else rawHost
-                                        val portSuffix = if (resolvedInfo.port in 1..65535 && resolvedInfo.port != 80) ":${resolvedInfo.port}" else ""
-                                        val candidateUrl = LocalDeviceHostValidator.normalizeLocalDeviceUrl("http://$formattedHost$portSuffix")
-                                        if (candidateUrl != null && probeValidStatusJson(candidateUrl, probeClient)) {
-                                            resultDeferred.complete(candidateUrl)
-                                            return@launch
+                                    val infoCallback = object : NsdManager.ServiceInfoCallback {
+                                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                                            resolvingServices.remove(serviceName)
+                                        }
+
+                                        override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
+                                            val addresses = updatedInfo.hostAddresses
+                                            val port = updatedInfo.port
+                                            nsdScope.launch(Dispatchers.IO) {
+                                                try {
+                                                    for (hostAddr in addresses) {
+                                                        if (probeAndCompleteNsdHost(hostAddr, port, probeClient, resultDeferred)) {
+                                                            break
+                                                        }
+                                                    }
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (_: Exception) {
+                                                } finally {
+                                                    resolvingServices.remove(serviceName)
+                                                }
+                                            }
+                                        }
+
+                                        override fun onServiceLost() {}
+                                        override fun onServiceInfoCallbackUnregistered() {}
+                                    }
+                                    activeInfoCallbacks.add(infoCallback)
+                                    nsdManager.registerServiceInfoCallback(
+                                        serviceInfo,
+                                        java.util.concurrent.Executor { it.run() },
+                                        infoCallback
+                                    )
+                                } catch (_: Exception) {
+                                    resolvingServices.remove(serviceName)
+                                }
+                            } else {
+                                nsdScope.launch(Dispatchers.IO) {
+                                    resolveMutex.withLock {
+                                        try {
+                                            val resolvedDeferred = CompletableDeferred<NsdServiceInfo?>()
+                                            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                                                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                                    resolvedDeferred.complete(null)
+                                                }
+
+                                                override fun onServiceResolved(resolvedInfo: NsdServiceInfo) {
+                                                    resolvedDeferred.complete(resolvedInfo)
+                                                }
+                                            })
+                                            val resolvedInfo = resolvedDeferred.await()
+                                            if (resolvedInfo != null) {
+                                                probeAndCompleteNsdHost(
+                                                    resolvedInfo.host,
+                                                    resolvedInfo.port,
+                                                    probeClient,
+                                                    resultDeferred
+                                                )
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                        } finally {
+                                            resolvingServices.remove(serviceName)
                                         }
                                     }
-                                } catch (_: Exception) {
-                                } finally {
-                                    resolving.set(false)
                                 }
                             }
                         }
-                    })
-                } catch (_: Exception) {
-                    resolving.set(false)
+                    }
+                    discoveryListener = listener
+                    nsdManager.discoverServices("_http._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+                    resultDeferred.await()
                 }
             }
-        }
-
-        return try {
-            nsdManager.discoverServices("_http._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-            withTimeoutOrNull(1400L) { resultDeferred.await() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
-            try {
-                nsdManager.stopServiceDiscovery(discoveryListener)
-            } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                for (cb in activeInfoCallbacks) {
+                    try {
+                        nsdManager.unregisterServiceInfoCallback(cb)
+                    } catch (_: Exception) {}
+                }
+            }
+            discoveryListener?.let { listener ->
+                try {
+                    nsdManager.stopServiceDiscovery(listener)
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -1198,24 +1648,31 @@ class CrossPointWifiManager(
 
         _connectionState.value = WifiConnectionState.SearchingOnLan
 
-        // 1. Try discovering CrossPoint on the local Wi-Fi network (LAN) first
-        val detected = autoDetectCrossPoint(preferredUrl = getLanBaseUrl())
-        if (detected != null) {
-            if (detected.contains("192.168.4.")) {
-                // Keep boundNetwork intact (or bind active Wi-Fi) so Android never routes hotspot traffic over cellular
-                webDavClient.updateBaseUrl(detected)
-                setConnectedToHotspot(detected.substringAfter("://").substringBefore('/'))
-            } else {
-                disconnectFromAp() // Ensure no stale AP network binding remains
-                webDavClient.updateBaseUrl(detected)
-                setConnectedOnLan(detected)
-            }
-            return true
-        }
+        return coroutineScope {
+            val currentJob = coroutineContext[Job]
+            discoveryJob = currentJob
+            try {
+                // 1. Try discovering CrossPoint on the local Wi-Fi network (LAN) first
+                val detected = autoDetectCrossPoint(preferredUrl = getLanBaseUrl())
+                if (!isActive) return@coroutineScope false
+                if (detected != null) {
+                    val connected = applyDetectedConnection(detected, webDavClient)
+                    if (!connected) {
+                        _connectionState.value = WifiConnectionState.Disconnected
+                    }
+                    return@coroutineScope connected
+                }
 
-        // 2. If not reachable on LAN, connect to the CrossPoint Hotspot AP
-        connectToCrossPointAp()
-        return false
+                // 2. If not reachable on LAN, connect to the CrossPoint Hotspot AP
+                if (!isActive) return@coroutineScope false
+                connectToCrossPointAp()
+                false
+            } finally {
+                if (discoveryJob === currentJob) {
+                    discoveryJob = null
+                }
+            }
+        }
     }
 
     fun isConnected(): Boolean {
@@ -1224,12 +1681,39 @@ class CrossPointWifiManager(
     }
 
     companion object {
+        private const val PREF_TRUSTED_LAN_IDENTITIES = "trusted_lan_reader_identities"
         private const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
-        private const val WATCHDOG_INTERVAL_MS = 12_000L
-        private const val WATCHDOG_PROBE_TIMEOUT_MS = 3_500L
+        private const val WATCHDOG_INTERVAL_MS = 15_000L
+        private const val WATCHDOG_PROBE_TIMEOUT_MS = 5_000L
         private const val WATCHDOG_MAX_FAILURES = 3
-        private const val UNREACHABLE_GRACE_MS = 8_000L
+        private const val UNREACHABLE_GRACE_MS = 10_000L
         private const val RESUME_LAN_PROBE_TIMEOUT_MS = 1_500L
         private const val RESUME_DISCOVERY_THROTTLE_MS = 5_000L
+
+        internal fun isValidCrossPointStatusJson(jsonStr: String): Boolean {
+            val trimmed = jsonStr.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+            return try {
+                val obj = JSONObject(trimmed)
+                val hasFirmwareKey = obj.has("version") ||
+                    obj.has("firmware") ||
+                    obj.has("firmwareFamily") ||
+                    obj.has("family") ||
+                    obj.has("fork")
+                val hasDeviceKey = obj.has("mode") ||
+                    obj.has("wifi_mode") ||
+                    obj.has("freeHeap") ||
+                    obj.has("free_heap") ||
+                    obj.has("device") ||
+                    obj.has("board") ||
+                    obj.has("model") ||
+                    obj.has("uptime") ||
+                    obj.has("ip") ||
+                    obj.has("hardwareMac")
+                hasFirmwareKey && hasDeviceKey
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }

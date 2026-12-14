@@ -81,7 +81,7 @@ String resources are split by domain (`strings.xml`, `strings_main.xml`, `string
 ## 3. UI & Material 3 Expressive Guidelines
 
 - **Strict Material Design 3 / M3 Expressive**:
-  - `MainScreen.kt` uses a single unified document stream (articles + books) with M3 `FilterChip`s (`All`, `Articles`, `Books`, `Unsent`) below the search bar, a top-right Archive `FilledTonalIconButton` navigating to `ArchiveScreen.kt`, and **no** bottom `NavigationBar` or `NavigationRail`.
+  - `MainScreen.kt` uses a single unified document stream (articles + books) with a compact Filter/Sort/View `DropdownMenu` (`All`, `Articles`, `Books`, `Unsent`, plus an active `InputChip` when filtered), a top-right Archive `IconButton` navigating to `ArchiveScreen.kt`, and **no** bottom `NavigationBar` or `NavigationRail`.
   - `CrossSendBottomToolbar` is the sole floating bottom bar (using an M3 `FloatingActionButton` for adding content and `CircularWavyProgressIndicator` / `LinearWavyProgressIndicator` where progress is shown).
   - Support Android 17 predictive back via `PredictiveBackHandler` to close selection modes, filters, search, and subpages cleanly.
 - **Material3 `1.5.0-rc01` API quirks** (verified against bundled AAR):
@@ -104,10 +104,22 @@ String resources are split by domain (`strings.xml`, `strings_main.xml`, `string
 2. **HTML & WebView Sanitization**:
    - `ArticleExtractor.sanitizeInlineFormatting` must strip all `on*` event attributes, unsafe schemes (`javascript:`, `vbscript:`, `data:`, including obfuscated whitespace/control characters), and active/embed tags (`script`, `style`, `noscript`, `iframe`, `object`, `embed`, `form`, `input`, `button`, `img`).
    - WebViews must keep `allowFileAccess = false`, `allowContentAccess = false`, and `MIXED_CONTENT_NEVER_ALLOW`.
-3. **CrossPoint Plugin Sandbox (`CrossPointDeviceSettingsScreen.kt`)**:
-   - JS bridge (`ScopedPluginJsBridge`) must scope storage to the active plugin's `folderName`, bind `enqueueJob` strictly to `plugin.folderName`, require declared permissions or explicit user consent for `crypto`, and allow `http://` only to the verified local CrossPoint device host.
-   - Non-official catalog hosts (`!= github.com / raw.githubusercontent.com`) must show the external host badge, prompt an explicit user confirmation dialog before install, and verify optional SHA-256 checksums.
-   - Escape injected JS strings safely (`JSONObject.quote(...)` + `</` -> `<\/`).
+3. **CrossPoint Web UI Sandbox (`DevicePluginSandbox.kt`)**:
+   - `DeviceWebUiSubpage` exposes **no** `@JavascriptInterface`, disables file/content access and mixed content, pins all HTTP/HTTPS navigations and subresources to the verified local CrossPoint reader origin, and enforces a `Content-Security-Policy` header on HTML responses (`connect-src 'self' ws://<host>:81 wss://<host>:81; frame-ancestors 'none'`).
+   - Unknown LAN readers discovered via UDP/NSD/mDNS require explicit user trust confirmation (`pendingDiscoveredReader`) before auto-connecting or syncing.
 4. **No PII or Metadata Leaks**:
    - Keep launcher PNGs (`icon/*.png`, `mipmap-*/*.png`) stripped of XMP/EXIF/text chunks (`iTXt`, `tEXt`, `zTXt`, `eXIf`).
    - Never commit personal paths, local machine names, emails, or keystore credentials; keep `backup_rules.xml` and `data_extraction_rules.xml` excluding WebView cookies, RSS DBs, and Wi-Fi credentials.
+
+---
+
+## 5. Share Sheet & Background Processing Guardrails
+
+- **Never revert `ShareProcessingWorker.dispatch(...)` to pure `WorkManager` / `setExpedited(...)`**:
+  - On Android 14–17, `JobScheduler` cancels expedited jobs on bind immediately after `ShareHandlerActivity` calls `finish()` (`cancelled while waiting for bind`), silently dropping browser shares.
+  - Always keep immediate in-process execution via `app.applicationScope.async(Dispatchers.IO, start = CoroutineStart.LAZY)` (registering `activeShares[shareId]` before `deferred.start()` to avoid races) paired with a **non-expedited** delayed WorkManager fallback (`expedited = false`, `20s` initial delay) for process-death or transient network retries.
+  - `ShareProcessingWorker.doWork()` must join any matching `activeShares[shareId]` via `await()` instead of duplicating work, and wrap `setForeground(...)` in `catch (e: Exception)` (rethrowing `CancellationException`).
+- **Never replace in-process `SyncManager.performSync()` with `WorkManager` / `setExpedited(...)` (`SyncUploadWorker`)**:
+  - Calling `SyncUploadWorker.enqueue(app)` in `MainViewModel.triggerSync()` or `CrossSendApp.onDeviceConnected` causes Android 14–17 `JobScheduler` to drop expedited jobs on bind, leaving the UI stuck on "queued" without ever syncing. Always execute `syncManager.performSync()` directly on `app.applicationScope`.
+- **Ignore browser `clipData` thumbnail URIs on `text/plain` URL shares**:
+  - Browsers such as Brave attach a screenshot thumbnail `content://` URI in `clipData` alongside `EXTRA_TEXT` URLs. Keep `ShareHandlerActivity.shouldIgnoreClipUriFallback(...)` so pure `text/plain` URL shares (without `EXTRA_STREAM` or `intent.data`) do not stage bogus screenshot files.

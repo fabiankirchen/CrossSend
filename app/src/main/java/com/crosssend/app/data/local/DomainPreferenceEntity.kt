@@ -26,4 +26,19 @@ object DomainHostUtils {
             null
         }
     }
+
+    fun formatAuthorWithHost(author: String?, sourceUrl: String?): String? {
+        val host = normalizeHost(sourceUrl)
+        val cleanAuthor = author?.trim()?.takeIf {
+            it.isNotBlank() &&
+                !it.equals("CrossSend", ignoreCase = true) &&
+                !it.equals("Unbekannt", ignoreCase = true) &&
+                !it.equals("Unknown", ignoreCase = true)
+        }
+        return when {
+            cleanAuthor != null && host != null && !cleanAuthor.contains(host, ignoreCase = true) ->
+                "$cleanAuthor, $host"
+            else -> cleanAuthor ?: host
+        }
+    }
 }

@@ -2,16 +2,8 @@
 
 package com.crosssend.app.ui.screens
 
-import android.content.ContentValues
-import android.content.Context
-import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
-import android.provider.OpenableColumns
-import com.crosssend.app.util.SafeLogger
+import com.crosssend.app.util.formatFileSize
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,179 +19,72 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularWavyProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.crosssend.app.CrossSendApp
+import androidx.compose.foundation.layout.imePadding
 import com.crosssend.app.R
-import com.crosssend.app.converter.DocumentProcessor
 import com.crosssend.app.network.RemoteDavItem
 import com.crosssend.app.network.WifiConnectionState
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.IOException
+import com.crosssend.app.network.isSafeSdCardPath
+import com.crosssend.app.network.parentSdCardPath
 import java.util.Locale
-
-internal const val MAX_SD_UPLOAD_BYTES = 150L * 1024 * 1024
-private const val TAG = "DeviceSdExplorerTab"
-
-internal sealed interface SdDownloadOutcome {
-    data class Saved(val fileName: String) : SdDownloadOutcome
-    data object SaveFailed : SdDownloadOutcome
-    data class DownloadFailed(val fileName: String) : SdDownloadOutcome
-    data class Error(val message: String) : SdDownloadOutcome
-}
-
-internal fun parentSdCardPath(currentPath: String): String {
-    val parent = currentPath.trimEnd('/').substringBeforeLast('/', "")
-    return if (parent.isBlank()) "/" else parent
-}
-
-internal suspend fun uploadUriToSdCard(
-    context: Context,
-    app: CrossSendApp,
-    uri: Uri,
-    currentDirectory: String
-): Result<Pair<String, Boolean>> {
-    if (!DocumentProcessor.isSafeSharedUri(context, uri)) {
-        return Result.failure(SecurityException("Unsafe shared URI"))
-    }
-    if (!isSafeSdCardPath(currentDirectory)) {
-        return Result.failure(SecurityException("Invalid target directory"))
-    }
-    return try {
-        var uploadFileName = "upload_${System.currentTimeMillis()}"
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx != -1) {
-                    uploadFileName = cursor.getString(nameIdx)
-                }
-            }
-        }
-        uploadFileName = uploadFileName.substringAfterLast('/').substringAfterLast('\\').replace("..", "_")
-        val safeFileName = File(uploadFileName).name.ifBlank { "upload_${System.currentTimeMillis()}.bin" }
-        val uploadExt = safeFileName.substringAfterLast('.', "bin").takeIf { it.isNotBlank() } ?: "bin"
-
-        val tempFile = ensureInsideDirectory(
-            context.cacheDir,
-            File.createTempFile("sd_upload_", ".$uploadExt", context.cacheDir)
-        )
-        val success = try {
-            withContext(Dispatchers.IO) {
-                val inputStream = context.contentResolver.openInputStream(uri)
-                    ?: throw IOException("Cannot open selected file")
-                inputStream.use { input ->
-                    tempFile.outputStream().use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        var totalRead = 0L
-                        var read: Int
-                        while (input.read(buffer).also { read = it } != -1) {
-                            totalRead += read
-                            if (totalRead > MAX_SD_UPLOAD_BYTES) {
-                                throw IOException("File exceeds 150 MB upload limit")
-                            }
-                            output.write(buffer, 0, read)
-                        }
-                    }
-                }
-            }
-
-            val remoteTarget = "${currentDirectory.trimEnd('/')}/$safeFileName"
-            withContext(Dispatchers.IO) {
-                app.webDavClient.uploadFile(tempFile, remoteTarget)
-            }
-        } finally {
-            tempFile.delete()
-        }
-        Result.success(safeFileName to success)
-    } catch (e: Exception) {
-        Result.failure(e)
-    }
-}
-
-internal suspend fun downloadItemFromSdCard(
-    context: Context,
-    app: CrossSendApp,
-    item: RemoteDavItem
-): SdDownloadOutcome {
-    if (!isSafeSdCardPath(item.path)) {
-        return SdDownloadOutcome.Error("Invalid SD card path")
-    }
-    val safeName = File(item.name).name.ifBlank { "download.bin" }
-    val downloadExt = safeName.substringAfterLast('.', "bin").takeIf { it.isNotBlank() } ?: "bin"
-    return try {
-        val tempFile = ensureInsideDirectory(
-            context.cacheDir,
-            File.createTempFile("sd_transfer_", ".$downloadExt", context.cacheDir)
-        )
-        try {
-            val success = withContext(Dispatchers.IO) {
-                app.webDavClient.downloadFile(item.path, tempFile)
-            }
-            if (success && tempFile.exists()) {
-                val saved = withContext(Dispatchers.IO) {
-                    saveToPublicDownloads(context, safeName, tempFile)
-                }
-                if (saved) SdDownloadOutcome.Saved(safeName) else SdDownloadOutcome.SaveFailed
-            } else {
-                SdDownloadOutcome.DownloadFailed(safeName)
-            }
-        } finally {
-            tempFile.delete()
-        }
-    } catch (e: Exception) {
-        SdDownloadOutcome.Error(e.message.orEmpty())
-    }
-}
-
-internal suspend fun deleteItemFromSdCard(
-    app: CrossSendApp,
-    item: RemoteDavItem
-): Boolean {
-    if (!isSafeSdCardPath(item.path)) return false
-    return withContext(Dispatchers.IO) {
-        app.webDavClient.deleteFile(item.path)
-    }
-}
 
 /**
  * Displays the CrossPoint reader SD card file explorer tab, including connection status,
  * folder navigation, file sizes, download, and delete actions.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FileExplorerTab(
     currentPath: String,
@@ -215,9 +100,11 @@ internal fun FileExplorerTab(
     onDirectHotspotConnect: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    downloadingFilePath: String? = null,
     fileLoadError: String? = null,
     onRetry: () -> Unit = {},
-    onChangeAddress: () -> Unit = {}
+    onChangeAddress: () -> Unit = {},
+    onCreateDirectory: (String) -> Unit = {}
 ) {
     if (!isConnected) {
         Box(
@@ -243,17 +130,22 @@ internal fun FileExplorerTab(
             .distinctBy { it.path }
             .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase(Locale.ROOT) }))
     }
+    val (dirCount, fileCount) = remember(sortedItems) {
+        val dirs = sortedItems.count { it.isDirectory }
+        dirs to (sortedItems.size - dirs)
+    }
+    var showCreateFolderDialog by rememberSaveable { mutableStateOf(false) }
+    var newFolderName by rememberSaveable { mutableStateOf("") }
+    var newFolderError by rememberSaveable { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            val dirCount = sortedItems.count { it.isDirectory }
-            val fileCount = sortedItems.count { !it.isDirectory }
             Text(
                 text = buildString {
                     if (dirCount > 0) append(pluralStringResource(R.plurals.dev_files_summary_folders, dirCount, dirCount))
@@ -264,11 +156,26 @@ internal fun FileExplorerTab(
                     }
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = {
+                    newFolderName = ""
+                    newFolderError = false
+                    showCreateFolderDialog = true
+                },
+                shapes = IconButtonDefaults.shapes()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CreateNewFolder,
+                    contentDescription = stringResource(R.string.dev_sd_new_folder),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
         }
 
-        if (isLoading) {
+        if (isLoading && sortedItems.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -325,6 +232,7 @@ internal fun FileExplorerTab(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilledTonalButton(
                                 onClick = onChangeAddress,
+                                shapes = ButtonDefaults.shapes(),
                                 colors = ButtonDefaults.filledTonalButtonColors(
                                     containerColor = MaterialTheme.colorScheme.surface,
                                     contentColor = MaterialTheme.colorScheme.onSurface
@@ -334,6 +242,7 @@ internal fun FileExplorerTab(
                             }
                             FilledTonalButton(
                                 onClick = onRetry,
+                                shapes = ButtonDefaults.shapes(),
                                 colors = ButtonDefaults.filledTonalButtonColors(
                                     containerColor = MaterialTheme.colorScheme.onErrorContainer,
                                     contentColor = MaterialTheme.colorScheme.errorContainer
@@ -347,12 +256,18 @@ internal fun FileExplorerTab(
             }
         } else if (sortedItems.isEmpty()) {
             val isSubfolder = currentPath != "/" && currentPath.isNotBlank()
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            PullToRefreshBox(
+                isRefreshing = isLoading,
+                onRefresh = onRetry,
+                modifier = Modifier.fillMaxSize()
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 if (isSubfolder) {
                     ParentFolderCard(
                         onClick = { onNavigateTo(parentSdCardPath(currentPath)) },
@@ -387,34 +302,112 @@ internal fun FileExplorerTab(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
+                }
             }
         } else {
             val isSubfolder = currentPath != "/" && currentPath.isNotBlank()
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+            PullToRefreshBox(
+                isRefreshing = isLoading,
+                onRefresh = onRetry,
+                modifier = Modifier.fillMaxSize()
             ) {
-                if (isSubfolder) {
-                    item(key = "__parent__") {
-                        ParentFolderCard(
-                            onClick = { onNavigateTo(parentSdCardPath(currentPath)) },
-                            modifier = Modifier.padding(vertical = 4.dp)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 6.dp,
+                        bottom = 88.dp
+                    )
+                ) {
+                    if (isSubfolder) {
+                        item(key = "__parent__", contentType = "parent") {
+                            ParentFolderCard(
+                                onClick = { onNavigateTo(parentSdCardPath(currentPath)) },
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+                        }
+                    }
+                    items(
+                        items = sortedItems,
+                        key = { it.path },
+                        contentType = { if (it.isDirectory) "dir" else "file" }
+                    ) { item ->
+                        SdCardItemRow(
+                            item = item,
+                            currentPath = currentPath,
+                            isDownloading = isDownloading,
+                            isThisItemDownloading = downloadingFilePath == item.path,
+                            locale = locale,
+                            onNavigateTo = onNavigateTo,
+                            onDownloadRequested = onDownloadRequested,
+                            onDeleteRequested = onDeleteRequested
                         )
                     }
                 }
-                items(sortedItems, key = { it.path }) { item ->
-                    SdCardItemRow(
-                        item = item,
-                        currentPath = currentPath,
-                        isDownloading = isDownloading,
-                        locale = locale,
-                        onNavigateTo = onNavigateTo,
-                        onDownloadRequested = onDownloadRequested,
-                        onDeleteRequested = onDeleteRequested
-                    )
-                }
             }
         }
+    }
+
+    if (showCreateFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateFolderDialog = false },
+            modifier = Modifier.imePadding(),
+            title = { Text(stringResource(R.string.dev_sd_new_folder_title), fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = {
+                        newFolderName = it
+                        newFolderError = false
+                    },
+                    label = { Text(stringResource(R.string.dev_sd_new_folder_label)) },
+                    singleLine = true,
+                    isError = newFolderError,
+                    supportingText = if (newFolderError) {
+                        { Text(stringResource(R.string.dev_sd_new_folder_error)) }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = newFolderName.trim()
+                        val valid = trimmed.isNotEmpty() &&
+                            trimmed != "." &&
+                            trimmed != ".." &&
+                            !trimmed.contains('/') &&
+                            !trimmed.contains('\\')
+                        if (!valid) {
+                            newFolderError = true
+                            return@TextButton
+                        }
+                        val base = currentPath.trimEnd('/')
+                        val targetPath = if (base.isEmpty() || base == "/") "/$trimmed" else "$base/$trimmed"
+                        if (!isSafeSdCardPath(targetPath)) {
+                            newFolderError = true
+                            return@TextButton
+                        }
+                        showCreateFolderDialog = false
+                        onCreateDirectory(targetPath)
+                    },
+                    shapes = ButtonDefaults.shapes()
+                ) {
+                    Text(stringResource(R.string.dev_sd_btn_create))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showCreateFolderDialog = false },
+                    shapes = ButtonDefaults.shapes()
+                ) {
+                    Text(stringResource(R.string.dev_btn_cancel))
+                }
+            }
+        )
     }
 }
 
@@ -423,11 +416,13 @@ private fun ParentFolderCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val parentFolderDesc = stringResource(R.string.dev_parent_folder)
     Card(
+        onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
-            .clickable(onClick = onClick),
+            .clearAndSetSemantics { contentDescription = parentFolderDesc },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     ) {
@@ -473,6 +468,7 @@ private fun SdCardItemRow(
     item: RemoteDavItem,
     currentPath: String,
     isDownloading: Boolean,
+    isThisItemDownloading: Boolean,
     locale: Locale,
     onNavigateTo: (String) -> Unit,
     onDownloadRequested: (RemoteDavItem) -> Unit,
@@ -481,24 +477,28 @@ private fun SdCardItemRow(
 ) {
     val isPluginEntry = item.isDirectory && (item.name.equals("plugins", true) || currentPath.contains("plugins", true))
     val isBookEntry = !item.isDirectory && (item.name.endsWith(".epub", true) || item.name.endsWith(".pdf", true))
+    val isXtchEntry = !item.isDirectory && (item.name.endsWith(".xtch", true) || item.name.endsWith(".xtc", true))
+    val isFontEntry = !item.isDirectory && (
+        item.name.endsWith(".cpfont", true) ||
+            item.name.endsWith(".ttf", true) ||
+            item.name.endsWith(".otf", true) ||
+            item.name.endsWith(".ttc", true)
+        )
     val isImageEntry = !item.isDirectory && (item.name.endsWith(".bmp", true) || item.name.endsWith(".jpg", true) || item.name.endsWith(".png", true))
     val canNavigateDir = item.isDirectory && isSafeSdCardPath(item.path)
 
     Card(
+        onClick = { if (canNavigateDir) onNavigateTo(item.path) },
+        enabled = canNavigateDir,
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
-            .padding(vertical = 4.dp)
-            .then(
-                if (canNavigateDir) {
-                    Modifier.clickable { onNavigateTo(item.path) }
-                } else {
-                    Modifier
-                }
-            ),
+            .padding(vertical = 4.dp),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            disabledContentColor = MaterialTheme.colorScheme.onSurface
         )
     ) {
         Row(
@@ -516,6 +516,8 @@ private fun SdCardItemRow(
                             isPluginEntry -> MaterialTheme.colorScheme.tertiaryContainer
                             item.isDirectory -> MaterialTheme.colorScheme.primaryContainer
                             isBookEntry -> MaterialTheme.colorScheme.tertiaryContainer
+                            isXtchEntry -> MaterialTheme.colorScheme.secondaryContainer
+                            isFontEntry -> MaterialTheme.colorScheme.tertiaryContainer
                             isImageEntry -> MaterialTheme.colorScheme.secondaryContainer
                             else -> MaterialTheme.colorScheme.surfaceVariant
                         }
@@ -527,6 +529,8 @@ private fun SdCardItemRow(
                         isPluginEntry -> Icons.Default.Extension
                         item.isDirectory -> Icons.Default.Folder
                         isBookEntry -> Icons.AutoMirrored.Filled.MenuBook
+                        isXtchEntry -> Icons.AutoMirrored.Outlined.Article
+                        isFontEntry -> Icons.Default.FontDownload
                         isImageEntry -> Icons.Default.Image
                         else -> Icons.Default.Description
                     },
@@ -535,6 +539,8 @@ private fun SdCardItemRow(
                         isPluginEntry -> MaterialTheme.colorScheme.onTertiaryContainer
                         item.isDirectory -> MaterialTheme.colorScheme.onPrimaryContainer
                         isBookEntry -> MaterialTheme.colorScheme.onTertiaryContainer
+                        isXtchEntry -> MaterialTheme.colorScheme.onSecondaryContainer
+                        isFontEntry -> MaterialTheme.colorScheme.onTertiaryContainer
                         isImageEntry -> MaterialTheme.colorScheme.onSecondaryContainer
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
@@ -569,18 +575,28 @@ private fun SdCardItemRow(
                     IconButton(
                         onClick = { onDownloadRequested(item) },
                         enabled = !isDownloading,
+                        shapes = IconButtonDefaults.shapes(),
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = stringResource(R.string.dev_action_download),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isThisItemDownloading) {
+                            CircularWavyProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = stringResource(R.string.dev_action_download),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
 
                     IconButton(
                         onClick = { onDeleteRequested(item) },
+                        enabled = !isDownloading,
+                        shapes = IconButtonDefaults.shapes(),
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -601,82 +617,4 @@ private fun SdCardItemRow(
             }
         }
     }
-}
-
-internal fun saveToPublicDownloads(context: Context, fileName: String, file: File): Boolean {
-    return try {
-        val safeName = File(fileName).name
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            .ifBlank { "download.bin" }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-                put(
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    when {
-                        safeName.endsWith(".epub", true) -> "application/epub+zip"
-                        safeName.endsWith(".pdf", true) -> "application/pdf"
-                        safeName.endsWith(".bmp", true) -> "image/bmp"
-                        safeName.endsWith(".png", true) -> "image/png"
-                        safeName.endsWith(".jpg", true) || safeName.endsWith(".jpeg", true) -> "image/jpeg"
-                        safeName.endsWith(".txt", true) -> "text/plain"
-                        else -> "application/octet-stream"
-                    }
-                )
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CrossPoint")
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return false
-            try {
-                val outputStream = resolver.openOutputStream(uri)
-                if (outputStream == null) {
-                    resolver.delete(uri, null, null)
-                    return false
-                }
-                outputStream.use { output ->
-                    file.inputStream().use { input -> input.copyTo(output) }
-                }
-                true
-            } catch (e: Exception) {
-                resolver.delete(uri, null, null)
-                throw e
-            }
-        } else {
-            val baseDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-            val targetDir = File(baseDownloads, "CrossPoint").apply { mkdirs() }
-            val dest = ensureInsideDirectory(targetDir, File(targetDir, safeName))
-            file.copyTo(dest, overwrite = true)
-            true
-        }
-    } catch (e: Exception) {
-        SafeLogger.e(TAG, "Failed to save downloaded file to public Downloads", e)
-        false
-    }
-}
-
-internal fun formatFileSize(bytes: Long, locale: Locale = Locale.getDefault()): String {
-    return when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-        else -> String.format(locale, "%.1f MB", bytes / (1024.0 * 1024.0))
-    }
-}
-
-internal fun isSafeSdCardPath(path: String): Boolean {
-    if (path.isBlank() || path.contains('\u0000')) return false
-    val normalized = path.replace('\\', '/')
-    if (!normalized.startsWith("/")) return false
-    val segments = normalized.split('/')
-    if (segments.any { it == ".." }) return false
-    return true
-}
-
-internal fun ensureInsideDirectory(dir: File, file: File): File {
-    val dirCanonical = dir.canonicalFile
-    val fileCanonical = file.canonicalFile
-    if (!fileCanonical.path.startsWith(dirCanonical.path + File.separator)) {
-        throw SecurityException("Invalid file path: $file outside of $dir")
-    }
-    return file
 }

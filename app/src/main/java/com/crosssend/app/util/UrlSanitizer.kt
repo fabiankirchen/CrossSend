@@ -1,7 +1,10 @@
 package com.crosssend.app.util
 
+import com.crosssend.app.converter.DocumentProcessor
+import com.crosssend.app.converter.EInkImageOptimizer
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.URI
 import java.util.Locale
 
 /**
@@ -26,6 +29,7 @@ object UrlSanitizer {
         "oly_",
         "vero_",
         "_hs",
+        "__hs",
         "guce_"
     )
 
@@ -36,6 +40,9 @@ object UrlSanitizer {
         "dclid",
         "wbraid",
         "gbraid",
+        "gad_source",
+        "gad_campaignid",
+        "srsltid",
         "msclkid",
         "yclid",
         "twclid",
@@ -143,4 +150,29 @@ object UrlSanitizer {
             append(fragment)
         }
     }
+}
+
+private val CLIPBOARD_WEB_URL_REGEX = Regex("""https?://[^\s]+""", RegexOption.IGNORE_CASE)
+
+/**
+ * Extracts and validates the first external `http://` or `https://` URL from [rawText]
+ * (such as clipboard contents), upgrading `http://` to `https://` and optionally stripping
+ * tracking parameters. Returns `normalizedUrl to displayHost`, or `null` if none is safe/valid.
+ */
+internal fun extractClipboardWebUrl(
+    rawText: String?,
+    stripTracking: Boolean = true
+): Pair<String, String>? {
+    val trimmed = rawText?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    val match = CLIPBOARD_WEB_URL_REGEX.find(trimmed) ?: return null
+    val candidate = match.value.trimEnd('.', ',', ';', ')', ']', '"', '\'')
+    val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(candidate, stripTracking = stripTracking)
+    if (!EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedUrl)) return null
+    val host = try {
+        URI(normalizedUrl).host
+    } catch (_: Exception) {
+        normalizedUrl.toHttpUrlOrNull()?.host
+    }?.removePrefix("www.")?.takeIf { it.isNotBlank() } ?: return null
+    return normalizedUrl to host
 }

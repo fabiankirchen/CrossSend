@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.crosssend.app.CrossSendApp
 import com.crosssend.app.R
@@ -13,16 +14,13 @@ import com.crosssend.app.data.local.DocumentEntity
 import com.crosssend.app.data.model.RenderMode
 import com.crosssend.app.util.EpubCoverLoader
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -31,7 +29,10 @@ import kotlinx.coroutines.withContext
  * ViewModel for the 90-day archive screen, managing archived document search, view mode,
  * batch deletion, and resending archived web articles to the reader.
  */
-class ArchiveViewModel(application: Application) : AndroidViewModel(application) {
+class ArchiveViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(application) {
 
     private val app: CrossSendApp
         get() = getApplication()
@@ -41,14 +42,13 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
 
     private val allArchivedFlow = documentDao.getArchivedDocuments()
 
-    val totalArchivedCount: StateFlow<Int> = allArchivedFlow
-        .map { it.size }
+    val totalArchivedCount: StateFlow<Int> = documentDao.getArchivedCountFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
 
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchQuery = MutableStateFlow(savedStateHandle.get<String>("archive_search_query") ?: "")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _isSearchVisible = MutableStateFlow(false)
+    private val _isSearchVisible = MutableStateFlow(savedStateHandle.get<Boolean>("archive_search_visible") ?: false)
     val isSearchVisible: StateFlow<Boolean> = _isSearchVisible.asStateFlow()
 
     private val _isGridView = MutableStateFlow(prefs.getBoolean(KEY_ARCHIVE_IS_GRID_VIEW, true))
@@ -60,8 +60,8 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedIds: StateFlow<Set<Long>> = _selectedIds.asStateFlow()
 
-    private val _uiEvents = MutableSharedFlow<UiMessage>(extraBufferCapacity = 16)
-    val uiEvents: SharedFlow<UiMessage> = _uiEvents.asSharedFlow()
+    private val _uiEvents = kotlinx.coroutines.channels.Channel<UiMessage>(kotlinx.coroutines.channels.Channel.BUFFERED)
+    val uiEvents: kotlinx.coroutines.flow.Flow<UiMessage> = _uiEvents.receiveAsFlow()
 
     val archivedDocuments: StateFlow<List<DocumentEntity>> = combine(
         allArchivedFlow,
@@ -83,6 +83,7 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
 
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
+        savedStateHandle["archive_search_query"] = query
     }
 
     fun toggleSearch() {
@@ -90,12 +91,15 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
             closeSearch()
         } else {
             _isSearchVisible.value = true
+            savedStateHandle["archive_search_visible"] = true
         }
     }
 
     fun closeSearch() {
         _searchQuery.value = ""
         _isSearchVisible.value = false
+        savedStateHandle["archive_search_query"] = ""
+        savedStateHandle["archive_search_visible"] = false
     }
 
     fun toggleGridView() {
@@ -144,9 +148,9 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                for (id in idsToDelete) {
-                    val doc = documentDao.getById(id) ?: continue
-                    documentDao.delete(doc)
+                val docs = documentDao.getByIds(idsToDelete)
+                documentDao.deleteByIds(idsToDelete)
+                for (doc in docs) {
                     EpubCoverLoader.deleteSidecarCoverForDocument(app, doc.fileName)
                 }
             }
@@ -158,12 +162,14 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
         val docsToDelete = archivedDocuments.value
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                val allArchived = docsToDelete.ifEmpty {
-                    documentDao.getAllDocuments().filter { it.syncStatus == com.crosssend.app.data.model.SyncStatus.ARCHIVED }
+                val fileNames = if (docsToDelete.isNotEmpty()) {
+                    docsToDelete.map { it.fileName }
+                } else {
+                    documentDao.getArchivedFileNamesOlderThan(Long.MAX_VALUE)
                 }
-                for (doc in allArchived) {
-                    documentDao.delete(doc)
-                    EpubCoverLoader.deleteSidecarCoverForDocument(app, doc.fileName)
+                documentDao.deleteAllArchived()
+                for (fileName in fileNames) {
+                    EpubCoverLoader.deleteSidecarCoverForDocument(app, fileName)
                 }
             }
         }
@@ -171,7 +177,10 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
 
     fun resendDocument(doc: DocumentEntity) {
         val url = doc.sourceUrl?.trim()?.takeIf { it.isNotBlank() } ?: return
-        val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(url)
+        val normalizedUrl = DocumentProcessor.normalizeExternalHttpsUrl(
+            url,
+            stripTracking = app.settingsRepository.settings.value.stripTrackingParams
+        )
         if (!EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedUrl)) return
 
         app.applicationScope.launch {
@@ -186,7 +195,7 @@ class ArchiveViewModel(application: Application) : AndroidViewModel(application)
                 app.documentProcessor.processWebUrl(normalizedUrl, doc.title)
             }
         }
-        _uiEvents.tryEmit(UiMessage.Resource(R.string.main_toast_resending_article))
+        _uiEvents.trySend(UiMessage.Resource(R.string.main_toast_resending_article))
     }
 
     companion object {

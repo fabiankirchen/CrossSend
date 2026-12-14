@@ -2,4 +2,40 @@
     <string name="app_name">CrossSend</string>
     <string name="share_target_title">Send to CrossPoint</string>
     <string name="status_disconnected">Not connected</string>
+    <string name="proc_action_open_browser">Open in Browser</string>
+    <string name="proc_channel_action_name">CrossSend Login &amp; Action Required</string>
+    <string name="proc_channel_action_desc">Notifications when login or browser confirmation is required</string>
+    <string name="proc_success_pdf_xtch_transferred">PDF transferred as Original Layout (XTCH)</string>
+    <string name="proc_success_pdf_xtch_saved">PDF saved as Original Layout (XTCH)</string>
+
+    <!-- App Settings Redesign: Presets, Live Preview & Sections -->
+    <string name="settings_section_presets">Reading Presets &amp; Preview</string>
+    <string name="settings_preset_reading_focus">Reading Focus</string>
+    <string name="settings_preset_reading_focus_desc">Balanced EPUB typography &amp; compact images</string>
+    <string name="settings_preset_magazine">Magazine</string>
+    <string name="settings_preset_magazine_desc">EPUB with sharper, larger article images</string>
+    <string name="settings_preset_original">Original Layout</string>
+    <string name="settings_preset_original_desc">Exact website layout rendered as XTCH pages</string>
+    <string name="settings_preset_custom">Custom</string>
+    <string name="settings_preset_custom_desc">Manual typography &amp; image settings</string>
+    <string name="settings_preview_title">E-Ink Live Preview</string>
+    <string name="settings_preview_sample_heading">Sample Article</string>
+    <string name="settings_preview_sample_body">Crisp E-Ink typography and optimized images ensure effortless reading in any light.</string>
+    <string name="settings_preview_sample_meta">%1$s · %2$d px · %3$d%% JPEG</string>
+    <string name="settings_fine_tuning_title">Fine-tuning</string>
+    <string name="settings_epub_typography_label">EPUB Typography</string>
+    <string name="settings_epub_font_scale">Font scale: %1$d%%</string>
+    <string name="settings_epub_line_height">Line spacing: %1$.2f×</string>
+    <string name="settings_epub_margin">Side margin: %1$.2f em</string>
+    <string name="settings_epub_typography_hint">Applied as base styling in generated EPUBs; your CrossPoint reader can adjust further.</string>
+    <string name="settings_folders_unsaved_badge">Unsaved changes</string>
+    <string name="settings_third_party_cookies_title">Allow third-party cookies</string>
+    <string name="settings_third_party_cookies_desc">Needed for some SSO or external paywall logins in the app browser.</string>
+    <string name="settings_allow_vpn_bypass_title">Allow cellular bypass with active VPN in AP mode</string>
+    <string name="settings_allow_vpn_bypass_desc">When off, CrossSend will never bypass an active VPN while connected to the offline reader hotspot.</string>
+    <string name="settings_auto_fetch_manifest_title">Auto-fetch articles from reader sync manifest</string>
+    <string name="settings_auto_fetch_manifest_desc">Downloads unknown HTTPS article URLs listed on the reader SD card (stateless reader mode, no cookies).</string>
+    <string name="settings_section_advanced">Advanced</string>
+    <string name="settings_debug_dumps_privacy_note">Stored locally in app cache (auto-disables after 24 hours). Emails, scripts, and secrets are redacted; excluded from cloud backups.</string>
+    <string name="settings_lan_scan_not_found">No CrossPoint reader found on local Wi-Fi.</string>
 </resources>

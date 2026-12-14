@@ -28,13 +28,16 @@ interface FeedDao {
     @Query("UPDATE feeds SET lastFetchedAt = :timestamp WHERE id = :id")
     suspend fun updateLastFetched(id: Long, timestamp: Long)
 
-    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt FROM feed_articles WHERE feedId = :feedId ORDER BY CASE WHEN publishedTimestamp > 0 THEN publishedTimestamp ELSE fetchedAt END DESC, id DESC")
+    @Query("UPDATE feeds SET lastFetchedAt = :timestamp, etag = :etag, lastModified = :lastModified WHERE id = :id")
+    suspend fun updateFeedCacheHeaders(id: Long, timestamp: Long, etag: String?, lastModified: String?)
+
+    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt, sortTimestamp FROM feed_articles WHERE feedId = :feedId ORDER BY sortTimestamp DESC, id DESC")
     fun getArticlesForFeedFlow(feedId: Long): Flow<List<FeedArticleEntity>>
 
-    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt FROM feed_articles WHERE feedId = :feedId ORDER BY CASE WHEN publishedTimestamp > 0 THEN publishedTimestamp ELSE fetchedAt END DESC, id DESC")
+    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt, sortTimestamp FROM feed_articles WHERE feedId = :feedId ORDER BY sortTimestamp DESC, id DESC")
     suspend fun getArticlesForFeed(feedId: Long): List<FeedArticleEntity>
 
-    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt FROM feed_articles ORDER BY CASE WHEN publishedTimestamp > 0 THEN publishedTimestamp ELSE fetchedAt END DESC, id DESC")
+    @Query("SELECT id, feedId, link, title, author, pubDate, publishedTimestamp, description, '' AS contentHtml, imageUrlsJoined, wordCount, readingTimeMinutes, fetchedAt, sortTimestamp FROM feed_articles ORDER BY sortTimestamp DESC, id DESC LIMIT 500")
     fun getAllFeedArticlesFlow(): Flow<List<FeedArticleEntity>>
 
     @Query("SELECT contentHtml FROM feed_articles WHERE id = :id LIMIT 1")
@@ -50,7 +53,7 @@ interface FeedDao {
         AND id NOT IN (
             SELECT id FROM feed_articles 
             WHERE feedId = :feedId 
-            ORDER BY CASE WHEN publishedTimestamp > 0 THEN publishedTimestamp ELSE fetchedAt END DESC, id DESC 
+            ORDER BY sortTimestamp DESC, id DESC 
             LIMIT :maxCount
         )
         """
@@ -58,16 +61,29 @@ interface FeedDao {
     suspend fun pruneOldArticlesForFeed(feedId: Long, maxCount: Int = 90)
 
     @Transaction
-    suspend fun upsertAndPruneFeed(feedId: Long, articles: List<FeedArticleEntity>, fetchedAt: Long, maxCount: Int = 90) {
+    suspend fun upsertAndPruneFeed(
+        feedId: Long,
+        articles: List<FeedArticleEntity>,
+        fetchedAt: Long,
+        maxCount: Int = 90,
+        etag: String? = null,
+        lastModified: String? = null
+    ) {
         if (articles.isNotEmpty()) {
             insertArticles(articles)
             pruneOldArticlesForFeed(feedId, maxCount)
         }
-        updateLastFetched(feedId, fetchedAt)
+        updateFeedCacheHeaders(feedId, fetchedAt, etag, lastModified)
     }
 
     @Query("DELETE FROM feed_articles WHERE feedId = :feedId")
     suspend fun deleteArticlesForFeed(feedId: Long)
+
+    @Transaction
+    suspend fun deleteFeedWithArticles(feed: FeedEntity) {
+        deleteArticlesForFeed(feed.id)
+        delete(feed)
+    }
 
     @Query("DELETE FROM feed_articles WHERE id = :id")
     suspend fun deleteArticleById(id: Long)

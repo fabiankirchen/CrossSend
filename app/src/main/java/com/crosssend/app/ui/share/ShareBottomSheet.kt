@@ -1,12 +1,14 @@
 package com.crosssend.app.ui.share
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -22,15 +25,19 @@ import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
@@ -55,13 +62,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,7 +96,8 @@ data class ShareSheetPayload(
     val shareUrl: String?,
     val domainHost: String?,
     val suggestedDocType: DocumentType,
-    val fileCount: Int = 0
+    val fileCount: Int = 0,
+    val isPdfShare: Boolean = false
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -90,13 +107,18 @@ fun ShareBottomSheet(
     settings: AppSettings,
     connectionState: WifiConnectionState,
     initialRenderMode: RenderMode,
+    onConfirm: (renderMode: RenderMode?, targetFolder: String, rememberForDomain: Boolean) -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     hasExistingDomainRule: Boolean = false,
-    onOpenInAppBrowser: (() -> Unit)? = null,
-    onConfirm: (renderMode: RenderMode?, targetFolder: String, rememberForDomain: Boolean) -> Unit,
-    onDismiss: () -> Unit
+    isDomainRuleLoaded: Boolean = true,
+    isStagingFiles: Boolean = false,
+    pdfPageCount: Int = 0,
+    sleepPreviewBitmap: ImageBitmap? = null,
+    onOpenInAppBrowser: (() -> Unit)? = null
 ) {
     val isUrlShare = !payload.shareUrl.isNullOrBlank()
+    val isSleepShare = payload.suggestedDocType == DocumentType.SLEEP
     val haptics = LocalHapticFeedback.current
     val statusColors = LocalStatusColors.current
 
@@ -106,27 +128,49 @@ fun ShareBottomSheet(
         connectionState is WifiConnectionState.SearchingOnLan
 
     val folderChoices = remember(settings, payload.suggestedDocType) {
-        buildList {
-            add(settings.defaultFolderFor(payload.suggestedDocType))
-            add(settings.articlesFolder)
-            add(settings.booksFolder)
-            add(settings.textsFolder)
-        }.distinct()
+        if (isSleepShare) {
+            listOf(settings.sleepFolder)
+        } else {
+            buildList {
+                add(settings.defaultFolderFor(payload.suggestedDocType))
+                add(settings.articlesFolder)
+                add(settings.booksFolder)
+                add(settings.textsFolder)
+            }.distinct()
+        }
     }
 
-    var selectedRenderMode by remember(initialRenderMode) { mutableStateOf(initialRenderMode) }
-    var selectedFolder by remember(payload.suggestedDocType, settings) {
+    var selectedRenderMode by rememberSaveable { mutableStateOf(initialRenderMode) }
+    LaunchedEffect(initialRenderMode) {
+        selectedRenderMode = initialRenderMode
+    }
+    var selectedFolder by rememberSaveable(payload.suggestedDocType, settings) {
         mutableStateOf(settings.defaultFolderFor(payload.suggestedDocType))
     }
-    var showFolderChips by remember { mutableStateOf(false) }
-    var rememberDomainRule by remember(hasExistingDomainRule) { mutableStateOf(hasExistingDomainRule) }
-    var countdownActive by remember(settings.shareFlowMode) {
+    var showFolderChips by rememberSaveable { mutableStateOf(false) }
+    var rememberDomainRule by rememberSaveable { mutableStateOf(hasExistingDomainRule) }
+    LaunchedEffect(hasExistingDomainRule) {
+        rememberDomainRule = hasExistingDomainRule
+    }
+    var countdownActive by rememberSaveable(settings.shareFlowMode) {
         mutableStateOf(settings.shareFlowMode == ShareFlowMode.AUTO_SEND_COUNTDOWN)
     }
     var countdownProgress by remember { mutableFloatStateOf(1f) }
+    val animatedCountdownProgress by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = countdownProgress.coerceIn(0f, 1f),
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 95, easing = androidx.compose.animation.core.LinearEasing),
+        label = "countdownProgress"
+    )
 
-    LaunchedEffect(countdownActive) {
-        if (!countdownActive) return@LaunchedEffect
+    val currentRenderMode by rememberUpdatedState(selectedRenderMode)
+    val currentFolder by rememberUpdatedState(selectedFolder)
+    val currentRememberDomainRule by rememberUpdatedState(rememberDomainRule)
+    val currentIsUrlShare by rememberUpdatedState(isUrlShare)
+    val currentIsPdfShare by rememberUpdatedState(payload.isPdfShare)
+
+    LaunchedEffect(countdownActive, isDomainRuleLoaded, isStagingFiles) {
+        if (!countdownActive || !isDomainRuleLoaded || isStagingFiles) return@LaunchedEffect
+        countdownProgress = 1f
         val totalSteps = 20
         for (step in 1..totalSteps) {
             delay(100L)
@@ -134,9 +178,9 @@ fun ShareBottomSheet(
         }
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         onConfirm(
-            if (isUrlShare) selectedRenderMode else null,
-            selectedFolder,
-            rememberDomainRule
+            if (currentIsUrlShare || currentIsPdfShare) currentRenderMode else null,
+            currentFolder,
+            currentRememberDomainRule
         )
     }
 
@@ -246,27 +290,39 @@ fun ShareBottomSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    val typeIcon = when {
-                        isUrlShare -> Icons.Default.Language
-                        payload.suggestedDocType == DocumentType.BOOK -> Icons.AutoMirrored.Filled.MenuBook
-                        payload.suggestedDocType == DocumentType.TEXT -> Icons.AutoMirrored.Filled.Notes
-                        else -> Icons.AutoMirrored.Filled.Article
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(42.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
+                    if (isSleepShare && sleepPreviewBitmap != null) {
+                        Image(
+                            bitmap = sleepPreviewBitmap,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(width = 45.dp, height = 75.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                    } else {
+                        val typeIcon = when {
+                            isUrlShare -> Icons.Default.Language
+                            isSleepShare -> Icons.Default.Bedtime
+                            payload.suggestedDocType == DocumentType.BOOK -> Icons.AutoMirrored.Filled.MenuBook
+                            payload.suggestedDocType == DocumentType.TEXT -> Icons.AutoMirrored.Filled.Notes
+                            else -> Icons.AutoMirrored.Filled.Article
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(42.dp)
                         ) {
-                            Icon(
-                                imageVector = typeIcon,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = typeIcon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -277,7 +333,11 @@ fun ShareBottomSheet(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val subtitle = payload.subtitle
+                        val subtitle = if (payload.isPdfShare && pdfPageCount > 0) {
+                            androidx.compose.ui.res.pluralStringResource(R.plurals.share_pdf_pages_badge, pdfPageCount, pdfPageCount)
+                        } else {
+                            payload.subtitle
+                        }
                         if (!subtitle.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
@@ -292,8 +352,23 @@ fun ShareBottomSheet(
                 }
             }
 
-            // Format selector + per-domain preference (URL shares only)
-            if (isUrlShare) {
+            // Staging progress indicator for large files
+            AnimatedVisibility(visible = isStagingFiles) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.share_staging_files),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            // Format selector + per-domain preference (URL and single-PDF shares)
+            if (isUrlShare || payload.isPdfShare) {
                 val modes = listOf(RenderMode.READER, RenderMode.ORIGINAL_LAYOUT)
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     modes.forEachIndexed { index, mode ->
@@ -322,57 +397,73 @@ fun ShareBottomSheet(
                     }
                 }
 
-                val domainHost = payload.domainHost
-                if (!domainHost.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                cancelCountdown()
-                                rememberDomainRule = !rememberDomainRule
-                            }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = stringResource(R.string.share_remember_domain_label, domainHost),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                if (isUrlShare) {
+                    val domainHost = payload.domainHost
+                    if (!domainHost.isNullOrBlank()) {
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp)
-                        )
-                        Switch(
-                            checked = rememberDomainRule,
-                            onCheckedChange = {
-                                cancelCountdown()
-                                rememberDomainRule = it
-                            }
-                        )
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .toggleable(
+                                    value = rememberDomainRule,
+                                    role = Role.Switch,
+                                    onValueChange = { checked ->
+                                        cancelCountdown()
+                                        rememberDomainRule = checked
+                                    }
+                                )
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = stringResource(R.string.share_remember_domain_label, domainHost),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp)
+                            )
+                            Switch(
+                                checked = rememberDomainRule,
+                                onCheckedChange = null
+                            )
+                        }
                     }
                 }
             }
 
             // Clickable target folder pill + quick switcher chips
+            val folderExpandedState = if (showFolderChips) {
+                stringResource(R.string.a11y_expanded)
+            } else {
+                stringResource(R.string.a11y_collapsed)
+            }
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable {
+                    .clickable(
+                        enabled = folderChoices.size > 1,
+                        role = androidx.compose.ui.semantics.Role.Button
+                    ) {
                         cancelCountdown()
+                        showFolderChips = !showFolderChips
+                    }
+                    .semantics {
                         if (folderChoices.size > 1) {
-                            showFolderChips = !showFolderChips
+                            stateDescription = folderExpandedState
                         }
                     }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -383,12 +474,24 @@ fun ShareBottomSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = stringResource(R.string.share_target_folder_label, selectedFolder),
+                        text = if (isSleepShare) {
+                            stringResource(R.string.share_sleepscreen_locked_folder, selectedFolder)
+                        } else {
+                            stringResource(R.string.share_target_folder_label, selectedFolder)
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (folderChoices.size > 1) {
+                        Icon(
+                            imageVector = if (showFolderChips) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
@@ -423,9 +526,11 @@ fun ShareBottomSheet(
             }
 
             // Optional 2s auto-send countdown banner
-            AnimatedVisibility(visible = countdownActive) {
+            AnimatedVisibility(visible = countdownActive && isDomainRuleLoaded && !isStagingFiles) {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
@@ -450,7 +555,7 @@ fun ShareBottomSheet(
                         }
                     }
                     LinearWavyProgressIndicator(
-                        progress = { countdownProgress.coerceIn(0f, 1f) },
+                        progress = { animatedCountdownProgress },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -470,7 +575,7 @@ fun ShareBottomSheet(
                             onOpenInAppBrowser()
                         },
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp)
+                        shapes = ButtonDefaults.shapes()
                     ) {
                         Icon(
                             imageVector = Icons.Default.Public,
@@ -490,13 +595,14 @@ fun ShareBottomSheet(
                         cancelCountdown()
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onConfirm(
-                            if (isUrlShare) selectedRenderMode else null,
+                            if (isUrlShare || payload.isPdfShare) selectedRenderMode else null,
                             selectedFolder,
                             rememberDomainRule
                         )
                     },
+                    enabled = !isStagingFiles,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp)
+                    shapes = ButtonDefaults.shapes()
                 ) {
                     Icon(
                         imageVector = if (isConnected) Icons.AutoMirrored.Filled.Send else Icons.Default.CloudUpload,

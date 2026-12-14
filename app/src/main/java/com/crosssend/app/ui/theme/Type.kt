@@ -1,115 +1,69 @@
 package com.crosssend.app.ui.theme
 
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Typography
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.DeviceFontFamilyName
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
 
-val Typography = Typography(
-    displayLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 57.sp,
-        lineHeight = 64.sp,
-        letterSpacing = (-0.25).sp
-    ),
-    displayMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 45.sp,
-        lineHeight = 52.sp,
-        letterSpacing = 0.sp
-    ),
-    displaySmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 36.sp,
-        lineHeight = 44.sp,
-        letterSpacing = 0.sp
-    ),
-    headlineLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 32.sp,
-        lineHeight = 40.sp,
-        letterSpacing = 0.sp
-    ),
-    headlineMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
-        lineHeight = 36.sp,
-        letterSpacing = 0.sp
-    ),
-    headlineSmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 24.sp,
-        lineHeight = 32.sp,
-        letterSpacing = 0.sp
-    ),
-    titleLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = 0.sp
-    ),
-    titleMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.15.sp
-    ),
-    titleSmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.1.sp
-    ),
-    bodyLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.5.sp
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.25.sp
-    ),
-    bodySmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.4.sp
-    ),
-    labelLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.1.sp
-    ),
-    labelMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.5.sp
-    ),
-    labelSmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.5.sp
-    )
+private val GoogleSansDisplayName = DeviceFontFamilyName("google-sans")
+private val GoogleSansTextName = DeviceFontFamilyName("google-sans-text")
+
+val GoogleSansDisplayFamily = FontFamily(
+    Font(GoogleSansDisplayName, weight = FontWeight.Normal),
+    Font(GoogleSansDisplayName, weight = FontWeight.Medium),
+    Font(GoogleSansDisplayName, weight = FontWeight.SemiBold),
+    Font(GoogleSansDisplayName, weight = FontWeight.Bold),
+    Font(GoogleSansTextName, weight = FontWeight.Normal),
+    Font(GoogleSansTextName, weight = FontWeight.Medium),
+    Font(GoogleSansTextName, weight = FontWeight.SemiBold),
+    Font(GoogleSansTextName, weight = FontWeight.Bold)
+)
+
+val GoogleSansTextFamily = FontFamily(
+    Font(GoogleSansTextName, weight = FontWeight.Normal),
+    Font(GoogleSansTextName, weight = FontWeight.Medium),
+    Font(GoogleSansTextName, weight = FontWeight.SemiBold),
+    Font(GoogleSansTextName, weight = FontWeight.Bold),
+    Font(GoogleSansDisplayName, weight = FontWeight.Normal),
+    Font(GoogleSansDisplayName, weight = FontWeight.Medium),
+    Font(GoogleSansDisplayName, weight = FontWeight.SemiBold),
+    Font(GoogleSansDisplayName, weight = FontWeight.Bold)
+)
+
+private val BaseTypography = Typography()
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+val Typography: Typography = BaseTypography.copy(
+    displayLarge = BaseTypography.displayLarge.copy(fontFamily = GoogleSansDisplayFamily),
+    displayMedium = BaseTypography.displayMedium.copy(fontFamily = GoogleSansDisplayFamily),
+    displaySmall = BaseTypography.displaySmall.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineLarge = BaseTypography.headlineLarge.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineMedium = BaseTypography.headlineMedium.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineSmall = BaseTypography.headlineSmall.copy(fontFamily = GoogleSansDisplayFamily),
+    titleLarge = BaseTypography.titleLarge.copy(fontFamily = GoogleSansDisplayFamily),
+    titleMedium = BaseTypography.titleMedium.copy(fontFamily = GoogleSansDisplayFamily),
+    titleSmall = BaseTypography.titleSmall.copy(fontFamily = GoogleSansDisplayFamily),
+    bodyLarge = BaseTypography.bodyLarge.copy(fontFamily = GoogleSansTextFamily),
+    bodyMedium = BaseTypography.bodyMedium.copy(fontFamily = GoogleSansTextFamily),
+    bodySmall = BaseTypography.bodySmall.copy(fontFamily = GoogleSansTextFamily),
+    labelLarge = BaseTypography.labelLarge.copy(fontFamily = GoogleSansTextFamily),
+    labelMedium = BaseTypography.labelMedium.copy(fontFamily = GoogleSansTextFamily),
+    labelSmall = BaseTypography.labelSmall.copy(fontFamily = GoogleSansTextFamily),
+    displayLargeEmphasized = BaseTypography.displayLargeEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    displayMediumEmphasized = BaseTypography.displayMediumEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    displaySmallEmphasized = BaseTypography.displaySmallEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineLargeEmphasized = BaseTypography.headlineLargeEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineMediumEmphasized = BaseTypography.headlineMediumEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    headlineSmallEmphasized = BaseTypography.headlineSmallEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    titleLargeEmphasized = BaseTypography.titleLargeEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    titleMediumEmphasized = BaseTypography.titleMediumEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    titleSmallEmphasized = BaseTypography.titleSmallEmphasized.copy(fontFamily = GoogleSansDisplayFamily),
+    bodyLargeEmphasized = BaseTypography.bodyLargeEmphasized.copy(fontFamily = GoogleSansTextFamily),
+    bodyMediumEmphasized = BaseTypography.bodyMediumEmphasized.copy(fontFamily = GoogleSansTextFamily),
+    bodySmallEmphasized = BaseTypography.bodySmallEmphasized.copy(fontFamily = GoogleSansTextFamily),
+    labelLargeEmphasized = BaseTypography.labelLargeEmphasized.copy(fontFamily = GoogleSansTextFamily),
+    labelMediumEmphasized = BaseTypography.labelMediumEmphasized.copy(fontFamily = GoogleSansTextFamily),
+    labelSmallEmphasized = BaseTypography.labelSmallEmphasized.copy(fontFamily = GoogleSansTextFamily)
 )

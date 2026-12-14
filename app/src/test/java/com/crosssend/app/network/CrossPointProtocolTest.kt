@@ -167,29 +167,27 @@ class CrossPointProtocolTest {
         assertEquals("/", WebDavClient.sanitizeRemotePath(" "))
         assertEquals("/", WebDavClient.sanitizeRemotePath("../.."))
         assertEquals("/Books/note.txt", WebDavClient.sanitizeRemotePath("Books/note\u0000.txt"))
+        assertEquals("/Books/clean/my file.epub", WebDavClient.sanitizeRemotePath("  Books\u0007 / \u001Fclean\u007F /  my file.epub \r\n "))
     }
 
     @Test
-    fun `isAllowedPluginConfigPath restricts config paths to active plugin namespace`() {
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/plugins/wallabag/config.json"))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/plugins/wallabag/token.json"))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/wallabag.json"))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("monthwallpaper", "/plugins", "/.crosspoint/month-wallpaper.json"))
+    fun `formatWsStartFrame strips colons and newlines from directory path`() {
+        assertEquals(
+            "START:test.epub:123456:/Articles/News",
+            WebDavClient.formatWsStartFrame("test.epub", 123456L, "/Articles:\r\n/News")
+        )
+        assertEquals(
+            "START:test.epub:123456:/",
+            WebDavClient.formatWsStartFrame("test.epub", 123456L, ":\r\n")
+        )
+    }
 
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/settings.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/wifi.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/opds.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/koreader.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/.crosspoint/other_plugin.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/sleep/cover.bmp"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wallabag", "/plugins", "/"))
-
-        // Prevent namespace collision where a malicious plugin names itself after a protected CrossPoint config store
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wifi", "/plugins", "/.crosspoint/wifi.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("wifi", "/plugins", "/plugins/wifi/config.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("opds", "/plugins", "/.crosspoint/opds.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("koreader", "/plugins", "/.crosspoint/koreader.json"))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginConfigPath("settings", "/plugins", "/.crosspoint/settings.json"))
+    @Test
+    fun `buildMkcolUrl encodes spaces and special characters in path segments`() {
+        assertEquals(
+            "http://192.168.4.1/Books/Sci%20Fi/My%20Collection%20%231",
+            WebDavClient.buildMkcolUrl("http://192.168.4.1", "/Books/Sci Fi/My Collection #1")
+        )
     }
 
     @Test
@@ -219,156 +217,62 @@ class CrossPointProtocolTest {
     }
 
     @Test
-    fun `resolvePluginScopedPath protects plugin code and manifests on write while allowing config files`() {
-        // Reads of manifest.json / plugin.js / device.json are allowed inside plugin namespace
-        assertEquals(
-            "/plugins/wallabag/manifest.json",
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "manifest.json", forWrite = false)
-        )
-        assertEquals(
-            "/plugins/wallabag/plugin.js",
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "plugin.js", forWrite = false)
-        )
+    fun `isLocalDeviceHost allows valid RFC1918 and mDNS local hosts and rejects internal or obfuscated hosts`() {
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("192.168.4.1", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("192.168.1.50", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("10.0.0.12", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("172.16.0.1", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("172.31.255.254", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("crosspoint.local", null))
+        assertTrue(LocalDeviceHostValidator.isLocalDeviceHost("onepage.local", null))
 
-        // Writes to config.json and /.crosspoint/<plugin>.json are allowed
-        assertEquals(
-            "/plugins/wallabag/config.json",
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "config.json", forWrite = true)
-        )
-        assertEquals(
-            "/.crosspoint/wallabag.json",
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "/.crosspoint/wallabag.json", forWrite = true)
-        )
-
-        // Writes to manifest.json, plugin.js, device.json, and any .js file must be blocked
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "manifest.json", forWrite = true)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "/plugins/wallabag/MANIFEST.JSON", forWrite = true)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "plugin.js", forWrite = true)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "device.json", forWrite = true)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "sub/helper.js", forWrite = true)
-        }
-
-        // Path traversal and protected CrossPoint system files are blocked for both read and write
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "../other/config.json", forWrite = false)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "/.crosspoint/wifi.json", forWrite = false)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "/.crosspoint/settings.json", forWrite = true)
-        }
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.resolvePluginScopedPath("wallabag", "/plugins", "/sleep/cover.bmp", forWrite = true)
-        }
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("foo.internal", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("0x7f000001", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("0177.0.0.1", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("2130706433", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("localhost", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("127.0.0.1", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("0.0.0.0", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("::1", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("169.254.169.254", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("172.32.0.1", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("8.8.8.8", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost(".local", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("foo..local", null))
+        assertFalse(LocalDeviceHostValidator.isLocalDeviceHost("", null))
     }
 
     @Test
-    fun `filterRelayHeaders strips hop-by-hop headers blank keys and CRLF injection while preserving safe headers`() {
-        val rawHeaders = """
+    fun `parseFontsJson parses CrossPoint v20 fonts endpoint response`() {
+        val fontsJson = """
             {
-              "Host": "evil.example.com",
-              "Connection": "keep-alive",
-              "Content-Length": "42",
-              "Transfer-Encoding": "chunked",
-              "Upgrade": "websocket",
-              "TE": "trailers",
-              "Trailer": "X-Check",
-              "Proxy-Authorization": "Basic secret",
-              "Proxy-Connection": "keep-alive",
-              "   ": "blank-key",
-              "Authorization": "Bearer abc123\r\nX-Injected: evil",
-              "Accept": "application/json",
-              "X-Custom\r\nHeader": "value\nline2"
+              "maxFamilies": 128,
+              "vectorFonts": true,
+              "families": ["Literata", "NotoSans", " "]
             }
         """.trimIndent()
-
-        val filtered = com.crosssend.app.ui.screens.filterRelayHeaders(rawHeaders)
-
-        assertFalse(filtered.containsKey("Host"))
-        assertFalse(filtered.containsKey("Connection"))
-        assertFalse(filtered.containsKey("Content-Length"))
-        assertFalse(filtered.containsKey("Transfer-Encoding"))
-        assertFalse(filtered.containsKey("Upgrade"))
-        assertFalse(filtered.containsKey("TE"))
-        assertFalse(filtered.containsKey("Trailer"))
-        assertFalse(filtered.containsKey("Proxy-Authorization"))
-        assertFalse(filtered.containsKey("Proxy-Connection"))
-        assertFalse(filtered.keys.any { it.isBlank() })
-
-        assertEquals("Bearer abc123X-Injected: evil", filtered["Authorization"])
-        assertEquals("application/json", filtered["Accept"])
-        assertEquals("valueline2", filtered["X-CustomHeader"])
-        assertTrue(filtered.values.none { it.contains('\r') || it.contains('\n') })
-        assertTrue(filtered.keys.none { it.contains('\r') || it.contains('\n') })
-        assertTrue(com.crosssend.app.ui.screens.filterRelayHeaders("").isEmpty())
-        assertTrue(com.crosssend.app.ui.screens.filterRelayHeaders("not-json").isEmpty())
+        val info = CrossPointDeviceClient.parseFontsJson(fontsJson)
+        assertTrue(info.supported)
+        assertTrue(info.vectorFonts)
+        assertEquals(128, info.maxFamilies)
+        assertEquals(listOf("Literata", "NotoSans"), info.families)
     }
 
     @Test
-    fun `isLocalDeviceHost allows valid RFC1918 and mDNS local hosts and rejects internal or obfuscated hosts`() {
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("192.168.4.1", null))
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("192.168.1.50", null))
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("10.0.0.12", null))
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("172.16.0.1", null))
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("172.31.255.254", null))
-        assertTrue(com.crosssend.app.ui.screens.isLocalDeviceHost("crosspoint.local", null))
+    fun `hardware profiles detect OnePage and Metalio E-Ink 4 Plus without false paper match`() {
+        val onePage = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("OnePage Reader")
+        assertEquals("ONEPAGE", onePage.id)
+        assertEquals(480, onePage.screenWidth)
+        assertEquals(800, onePage.screenHeight)
 
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("foo.internal", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("0x7f000001", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("0177.0.0.1", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("2130706433", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("localhost", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("127.0.0.1", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("0.0.0.0", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("::1", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("169.254.169.254", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("172.32.0.1", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("8.8.8.8", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost(".local", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("foo..local", null))
-        assertFalse(com.crosssend.app.ui.screens.isLocalDeviceHost("", null))
-    }
+        val metalioPlus = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("Metalio E-Ink 4 Plus")
+        assertEquals("METALIO_4_PLUS", metalioPlus.id)
+        assertEquals(684, metalioPlus.screenWidth)
+        assertEquals(1216, metalioPlus.screenHeight)
 
-    @Test
-    fun `buildPluginHostHtml injects dynamic theme colors and uses css error variable`() {
-        val customColors = com.crosssend.app.ui.screens.PluginHostThemeColors(
-            background = "#101112",
-            surface = "#202122",
-            surfaceContainer = "#303132",
-            primary = "#AABBCC",
-            onPrimary = "#010203",
-            primaryContainer = "#405060",
-            onPrimaryContainer = "#DDEEFF",
-            onSurface = "#F1F2F3",
-            onSurfaceVariant = "#C1C2C3",
-            outlineVariant = "#707172",
-            error = "#FF5544",
-            onErrorContainer = "#FFDAD6"
-        )
-        val html = com.crosssend.app.ui.screens.buildPluginHostHtml(
-            folderName = "wallabag",
-            pluginJs = "console.log('ok');",
-            isDarkTheme = true,
-            startErrorPrefix = "Error: ",
-            themeColors = customColors
-        )
-
-        assertTrue(html.contains("--bg-color: #101112;"))
-        assertTrue(html.contains("--primary: #AABBCC;"))
-        assertTrue(html.contains("--error: #FF5544;"))
-        assertTrue(html.contains("--on-error-container: #FFDAD6;"))
-        assertTrue(html.contains("errDiv.style.color = 'var(--error)';"))
-        assertFalse(html.contains("#ffb4ab"))
+        // Generic "ePaper" should not falsely trigger M5PAPER (540x960)
+        val genericEpaper = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("Generic ePaper")
+        assertEquals("X4", genericEpaper.id)
     }
 
     @Test
@@ -394,71 +298,73 @@ class CrossPointProtocolTest {
     }
 
     @Test
-    fun `isAllowedPluginDeviceRelay allows read-only allowlisted GET paths on matching local device only`() {
-        val apBase = "http://192.168.4.1"
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$apBase/api/status", apBase))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$apBase/api/plugins", apBase))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$apBase/api/plugin-jobs", apBase))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay(" get ", "$apBase/api/status/", apBase))
+    fun `createLocalDeviceOnlyDns rejects non-local public loopback and link-local IPs`() {
+        LocalDeviceHostValidator.clearMdnsCacheForTests()
+        val dns = LocalDeviceHostValidator.createLocalDeviceOnlyDns()
 
-        val mdnsBase = "http://crosspoint.local:8080"
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$mdnsBase/api/status", mdnsBase))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$mdnsBase/api/plugins", mdnsBase))
-        assertTrue(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$mdnsBase/api/plugin-jobs?id=1", mdnsBase))
+        assertEquals(listOf(java.net.InetAddress.getByName("192.168.4.1")), dns.lookup("192.168.4.1"))
+        assertEquals(listOf(java.net.InetAddress.getByName("10.0.0.12")), dns.lookup("10.0.0.12"))
+        assertEquals(listOf(java.net.InetAddress.getByName("172.16.0.1")), dns.lookup("172.16.0.1"))
 
-        // Block non-GET methods even on allowlisted paths
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("POST", "$apBase/api/status", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("PUT", "$apBase/api/plugins", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("DELETE", "$apBase/api/plugin-jobs", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("PATCH", "$apBase/api/status", apBase))
-
-        // Block mutating and sensitive paths
-        for (blockedPath in listOf("/api/files", "/api/settings", "/upload", "/delete", "/edit", "/api/ota", "/api/status/extra", "/")) {
-            assertFalse(
-                "Expected $blockedPath to be blocked",
-                com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "$apBase$blockedPath", apBase)
-            )
+        for (blockedHost in listOf("127.0.0.1", "8.8.8.8", "169.254.169.254", "::1", "localhost")) {
+            assertThrows(java.net.UnknownHostException::class.java) {
+                dns.lookup(blockedHost)
+            }
         }
-
-        // Block mismatched host, mismatched port, and https:// scheme
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "http://192.168.1.50/api/status", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "http://192.168.4.1:8080/api/status", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "http://crosspoint.local:8081/api/status", mdnsBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "http://crosspoint.local/api/status", mdnsBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "https://192.168.4.1/api/status", apBase))
-        assertFalse(com.crosssend.app.ui.screens.isAllowedPluginDeviceRelay("GET", "https://192.168.4.1/api/status", "https://192.168.4.1"))
     }
 
     @Test
-    fun `mergeExpectedPluginHashes normalizes prioritizes catalog and rejects conflicting manifest hashes`() {
-        val merged = com.crosssend.app.ui.screens.mergeExpectedPluginHashes(
-            catalogHashes = mapOf(
-                "  Plugin.JS  " to "  AABBCC  ",
-                "manifest.json" to "112233",
-                "   " to "ignored",
-                "empty.bin" to "   "
-            ),
-            manifestHashes = mapOf(
-                "plugin.js" to "aabbcc",
-                "  Assets/Icon.PNG " to " DDEEFF ",
-                "manifest.json" to "   "
-            )
-        )
+    fun `CrossPointHardwareProfile uses word-boundary matching so custom hostnames do not misclassify X4`() {
+        val x4Custom = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("crosspoint-a4f2")
+        assertEquals(com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.X4, x4Custom)
 
-        assertEquals(
-            mapOf(
-                "plugin.js" to "aabbcc",
-                "manifest.json" to "112233",
-                "assets/icon.png" to "ddeeff"
-            ),
-            merged
-        )
+        val eego = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("EEGOREAD A4")
+        assertEquals(com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.EEGOREAD_A4, eego)
 
-        assertThrows(SecurityException::class.java) {
-            com.crosssend.app.ui.screens.mergeExpectedPluginHashes(
-                catalogHashes = mapOf("plugin.js" to "aabbcc"),
-                manifestHashes = mapOf("PLUGIN.JS" to "deadbeef")
-            )
-        }
+        val status = CrossPointDeviceClient.parseStatusJson("""{"version":"2.1.0","device":"Xteink X4","hostname":"reader-m4-lab"}""")
+        assertEquals("Xteink X4", status.deviceModel)
+        assertEquals(480, status.screenWidth)
+        assertEquals(800, status.screenHeight)
+    }
+
+    @Test
+    fun `isValidCrossPointStatusJson rejects empty or unrelated JSON and accepts valid reader status`() {
+        assertFalse(CrossPointWifiManager.isValidCrossPointStatusJson("{}"))
+        assertFalse(CrossPointWifiManager.isValidCrossPointStatusJson("""{"hello":"world"}"""))
+        assertFalse(CrossPointWifiManager.isValidCrossPointStatusJson("not json"))
+        assertTrue(CrossPointWifiManager.isValidCrossPointStatusJson("""{"version":"2.1.0","mode":"STA"}"""))
+        assertTrue(CrossPointWifiManager.isValidCrossPointStatusJson("""{"firmwareFamily":"crosspoint","freeHeap":120000}"""))
+    }
+
+    @Test
+    fun `buildWebSocketUploadUrl uses advertised custom port when valid`() {
+        assertEquals("ws://192.168.1.50:8181/", WebDavClient.buildWebSocketUploadUrl("http://192.168.1.50", 8181))
+        assertEquals("ws://192.168.4.1:81/", WebDavClient.buildWebSocketUploadUrl("http://192.168.4.1"))
+    }
+
+    @Test
+    fun `CrossPointHardwareProfile distinguishes PaperMono 480x800 from M5Paper 540x960`() {
+        val paperMono = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("M5Stack PaperMono")
+        assertEquals("PAPERMONO", paperMono.id)
+        assertEquals(480, paperMono.screenWidth)
+        assertEquals(800, paperMono.screenHeight)
+
+        val m5Paper = com.crosssend.app.converter.EInkImageOptimizer.Companion.CrossPointHardwareProfile.fromModelString("M5Stack M5PaperS3")
+        assertEquals("M5PAPER", m5Paper.id)
+        assertEquals(540, m5Paper.screenWidth)
+        assertEquals(960, m5Paper.screenHeight)
+
+        val status = CrossPointDeviceClient.parseStatusJson("""{"version":"2.1.0","device":"PaperMono"}""")
+        assertTrue(status.isPaperMono)
+        assertFalse(status.isM5)
+        assertEquals(480, status.screenWidth)
+        assertEquals(800, status.screenHeight)
+    }
+
+    @Test
+    fun `normalizeLocalDeviceUrlFast preserves dot-local hostnames without DNS lookup`() {
+        assertEquals("http://picco.local", LocalDeviceHostValidator.normalizeLocalDeviceUrlFast("http://picco.local/"))
+        assertEquals("http://crosspoint.local:8080", LocalDeviceHostValidator.normalizeLocalDeviceUrlFast("crosspoint.local:8080"))
+        assertNull(LocalDeviceHostValidator.normalizeLocalDeviceUrlFast("example.com"))
     }
 }

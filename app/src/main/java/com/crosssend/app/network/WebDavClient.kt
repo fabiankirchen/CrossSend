@@ -6,8 +6,10 @@ import android.util.Xml
 import androidx.core.content.edit
 import com.crosssend.app.converter.EInkImageOptimizer
 import com.crosssend.app.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -51,7 +53,9 @@ class WebDavClient(
         private const val WS_READY_TIMEOUT_MS = 8000L
         private const val WS_DONE_TIMEOUT_MS = 60_000L
         private const val WS_CHUNK_SIZE_BYTES = 16 * 1024
-        private const val WS_MAX_QUEUE_BYTES = 512L * 1024L
+        private const val WS_MAX_QUEUE_BYTES = 128L * 1024L
+        private const val WS_FAILURE_COOLDOWN_MS = 120_000L
+        private const val TRANSFER_PROGRESS_THROTTLE_MS = 250L
         private const val MAX_SD_DOWNLOAD_BYTES = 100L * 1024 * 1024
 
         internal sealed class WsServerFrame {
@@ -63,18 +67,31 @@ class WebDavClient(
         }
 
         fun sanitizeRemotePath(rawPath: String): String {
-            val normalized = rawPath
-                .replace("\u0000", "")
-                .replace('\\', '/')
+            val normalized = buildString(rawPath.length) {
+                for (ch in rawPath) {
+                    if (ch != '\u007F' && ch !in '\u0000'..'\u001F') {
+                        append(if (ch == '\\') '/' else ch)
+                    }
+                }
+            }
             val segments = normalized.split('/')
-                .filter { segment ->
+                .mapNotNull { segment ->
                     val trimmed = segment.trim()
-                    trimmed.isNotEmpty() && trimmed != "." && trimmed != ".."
+                    if (trimmed.isNotEmpty() && trimmed != "." && trimmed != "..") trimmed else null
                 }
             return if (segments.isEmpty()) "/" else "/" + segments.joinToString("/")
         }
 
-        internal fun buildWebSocketUploadUrl(baseUrl: String): String? {
+        internal fun buildMkcolUrl(baseUrl: String, remotePath: String): String {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+            val cleanPath = sanitizeRemotePath(remotePath)
+            val encodedPath = cleanPath.split("/").joinToString("/") { segment ->
+                if (segment.isEmpty()) "" else URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+            }
+            return "$cleanBase$encodedPath"
+        }
+
+        internal fun buildWebSocketUploadUrl(baseUrl: String, wsPort: Int = WS_UPLOAD_PORT): String? {
             val trimmed = baseUrl.trim()
             if (trimmed.isEmpty()) return null
             val withScheme = if (!trimmed.contains("://")) "http://$trimmed" else trimmed
@@ -86,7 +103,8 @@ class WebDavClient(
                     else -> return null
                 }
                 val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
-                "$wsScheme://$host:$WS_UPLOAD_PORT/"
+                val effectivePort = if (wsPort in 1..65535) wsPort else WS_UPLOAD_PORT
+                "$wsScheme://$host:$effectivePort/"
             } catch (_: Exception) {
                 null
             }
@@ -107,6 +125,10 @@ class WebDavClient(
 
         internal fun formatWsStartFrame(fileName: String, fileSize: Long, dirPath: String): String {
             val normalizedDir = sanitizeRemotePath(dirPath)
+                .replace(":", "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .ifBlank { "/" }
             val safeName = fileName
                 .replace("\u0000", "")
                 .replace("/", "_")
@@ -143,16 +165,26 @@ class WebDavClient(
         context?.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
             ?.getString("base_url", initialBaseUrl) ?: initialBaseUrl
         ).let { stored ->
-            LocalDeviceHostValidator.normalizeLocalDeviceUrl(stored) ?: "http://crosspoint.local"
+            LocalDeviceHostValidator.normalizeLocalDeviceUrlFast(stored) ?: "http://crosspoint.local"
         }
 
-    private val baseClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
-        .build()
+    private val baseClient: OkHttpClient = (resolveWifiManager()?.localDeviceBaseClient?.newBuilder()
+        ?: OkHttpClient.Builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 4
+                maxRequestsPerHost = 2
+            })
+            .connectionPool(okhttp3.ConnectionPool(2, 15, TimeUnit.SECONDS))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns())
+            .addInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+            .addNetworkInterceptor(LocalDeviceHostValidator.createLocalDeviceCleartextGuardInterceptor())
+        ).build()
 
     @Volatile
     private var cachedApNetwork: Network? = null
@@ -162,50 +194,58 @@ class WebDavClient(
     private var cachedWsParentClient: OkHttpClient? = null
     @Volatile
     private var cachedWsClient: OkHttpClient? = null
+    private val wsPortsByBaseUrl = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val wsCooldownUntilMsByBaseUrl = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val nativeApiSupportedByHost = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    fun setWebSocketPort(targetBaseUrl: String, port: Int) {
+        if (port in 1..65535) {
+            wsPortsByBaseUrl[targetBaseUrl.trim().trimEnd('/')] = port
+        }
+    }
 
     private fun resolveWifiManager(): CrossPointWifiManager? {
         return wifiManager ?: (context?.applicationContext as? com.crosssend.app.CrossSendApp)?.wifiManager
     }
 
-    private fun notifyIfUnreachable(e: Exception) {
-        if (e is ConnectException ||
+    private fun isHostUnreachableException(e: Exception): Boolean {
+        return e is ConnectException ||
             e is UnknownHostException ||
             e is NoRouteToHostException ||
-            e is SocketTimeoutException
-        ) {
+            e is SocketTimeoutException ||
+            e is SecurityException
+    }
+
+    private fun notifyIfUnreachable(e: Exception) {
+        if (isHostUnreachableException(e)) {
             resolveWifiManager()?.reportDeviceUnreachable()
         }
     }
 
     val client: OkHttpClient
         get() {
-            val apNet = resolveWifiManager()?.getApNetwork() ?: return baseClient
+            val apNet = resolveWifiManager()?.getApNetwork()
+            if (apNet == null) {
+                if (cachedApNetwork != null || cachedApClient != null) {
+                    synchronized(this) {
+                        cachedApNetwork = null
+                        cachedApClient = null
+                    }
+                }
+                return baseClient
+            }
             val existing = cachedApClient
-            if (existing != null && apNet === cachedApNetwork) {
+            if (existing != null && apNet == cachedApNetwork) {
                 return existing
             }
             return synchronized(this) {
                 val current = cachedApClient
-                if (current != null && apNet === cachedApNetwork) {
+                if (current != null && apNet == cachedApNetwork) {
                     current
                 } else {
                     val newClient = baseClient.newBuilder()
                         .socketFactory(apNet.socketFactory)
-                        .dns(object : okhttp3.Dns {
-                            override fun lookup(hostname: String): List<java.net.InetAddress> {
-                                return try {
-                                    apNet.getAllByName(hostname).toList()
-                                } catch (_: Exception) {
-                                    val localAddrs = java.net.InetAddress.getAllByName(hostname).filter { addr ->
-                                        LocalDeviceHostValidator.isAllowedLocalAddress(addr)
-                                    }
-                                    if (localAddrs.isEmpty()) {
-                                        throw UnknownHostException("Blocked non-local fallback DNS resolution for AP host: $hostname")
-                                    }
-                                    localAddrs
-                                }
-                            }
-                        })
+                        .dns(LocalDeviceHostValidator.createLocalDeviceOnlyDns(apNet))
                         .build()
                     cachedApNetwork = apNet
                     cachedApClient = newClient
@@ -227,8 +267,9 @@ class WebDavClient(
             } else {
                 val newWsClient = parent.newBuilder()
                     .connectTimeout(WS_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .readTimeout(30, TimeUnit.SECONDS)
-                    .writeTimeout(30, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .writeTimeout(60, TimeUnit.SECONDS)
+                    .pingInterval(45, TimeUnit.SECONDS)
                     .build()
                 cachedWsParentClient = parent
                 cachedWsClient = newWsClient
@@ -244,6 +285,7 @@ class WebDavClient(
             return false
         }
         this.baseUrl = normalized
+        this.wsCooldownUntilMsByBaseUrl.remove(normalized)
         context?.getSharedPreferences("crosspoint_prefs", Context.MODE_PRIVATE)
             ?.edit {
                 putString("base_url", normalized)
@@ -268,6 +310,8 @@ class WebDavClient(
                     return@withContext true
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {}
 
         try {
@@ -279,8 +323,10 @@ class WebDavClient(
                 }
                 ok
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            SafeLogger.d(tag, "isReachable failed for $baseUrl: ${e.message}")
+            SafeLogger.d(tag, "isReachable failed for ${SafeLogger.redactUrl(baseUrl)}: ${e.message}")
             notifyIfUnreachable(e)
             false
         }
@@ -303,50 +349,74 @@ class WebDavClient(
                     .add("path", parent)
                     .build()
                 val request = Request.Builder().url("$baseUrl/mkdir").post(formBody).build()
-                client.newCall(request).execute().close()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 409) {
+                        throw IOException("Native /mkdir returned HTTP ${response.code}")
+                    }
+                }
                 resolveWifiManager()?.onTransferProgress()
                 current += "/$part"
             }
+            nativeApiSupportedByHost[baseUrl] = true
             return@withContext true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            SafeLogger.d(tag, "Native /mkdir failed, falling back to MKCOL: ${e.message}")
+            if (nativeApiSupportedByHost[baseUrl] == null) {
+                SafeLogger.d(tag, "Native /mkdir failed, falling back to MKCOL: ${e.message}")
+            }
         }
 
         // 2. Fallback to WebDAV MKCOL
         val parts = cleanPath.trim('/').split('/').filter { it.isNotBlank() }
         var cur = ""
+        var allOk = true
         for (part in parts) {
             cur += "/$part"
-            val url = "$baseUrl$cur"
+            val url = buildMkcolUrl(baseUrl, cur)
             val mkcolRequest = Request.Builder().url(url).method("MKCOL", null).build()
             try {
-                client.newCall(mkcolRequest).execute().close()
+                client.newCall(mkcolRequest).execute().use { response ->
+                    if (response.code !in 200..299 && response.code != 405 && response.code != 409) {
+                        allOk = false
+                    }
+                }
                 resolveWifiManager()?.onTransferProgress()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                allOk = false
                 notifyIfUnreachable(e)
             }
         }
-        true
+        allOk
     }
 
     suspend fun listDirectoryResult(remotePath: String): Result<List<RemoteDavItem>> = withContext(Dispatchers.IO) {
         val cleanPath = sanitizeRemotePath(remotePath)
 
-        // 1. Try native CrossPoint REST API first (fast JSON, ~20ms on ESP32)
         var lastException: Exception? = null
         try {
             val encoded = if (cleanPath == "/") "" else "?path=" + URLEncoder.encode(cleanPath, "UTF-8")
             val apiUrl = "$baseUrl/api/files$encoded"
             val request = Request.Builder().url(apiUrl).get().build()
             client.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    SafeLogger.d(tag, "Native /api/files returned 404 for ${SafeLogger.redactPath(cleanPath)}; skipping PROPFIND fallback")
+                    return@withContext Result.failure(Exception("HTTP 404 (${SafeLogger.redactUrl(baseUrl)})"))
+                }
                 if (response.isSuccessful) {
                     val body = response.body?.let { EInkImageOptimizer.readBoundedString(it, 5L * 1024 * 1024) }
                     if (!body.isNullOrBlank() && body.trim().startsWith("[")) {
+                        nativeApiSupportedByHost[baseUrl] = true
                         val arr = JSONArray(body)
                         val items = mutableListOf<RemoteDavItem>()
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
-                            val name = obj.getString("name")
+                            val name = obj.optString("name", "")
+                            if (name.isBlank() || name == "." || name.contains('/') || name.contains('\\') || name.contains("..")) {
+                                continue
+                            }
                             val isDir = obj.optBoolean("isDirectory", false)
                             val size = obj.optLong("size", 0L)
                             val itemPath = sanitizeRemotePath(if (cleanPath == "/") "/$name" else "$cleanPath/$name")
@@ -366,6 +436,8 @@ class WebDavClient(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             lastException = e
             SafeLogger.d(tag, "Native /api/files failed, falling back to WebDAV: ${e.message}")
@@ -397,7 +469,7 @@ class WebDavClient(
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful && response.code != 207) {
                     SafeLogger.e(tag, "PROPFIND failed with HTTP ${response.code}")
-                    return@withContext Result.failure(Exception("HTTP ${response.code} ($baseUrl)"))
+                    return@withContext Result.failure(Exception("HTTP ${response.code} (${SafeLogger.redactUrl(baseUrl)})"))
                 }
 
                 val xmlBody = response.body?.let { EInkImageOptimizer.readBoundedString(it, 5L * 1024 * 1024) }
@@ -405,6 +477,8 @@ class WebDavClient(
                 if (xmlBody == null) return@withContext Result.success(emptyList())
                 Result.success(parsePropfindXml(xmlBody, cleanPath))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             SafeLogger.e(tag, "Error during PROPFIND", e)
             notifyIfUnreachable(e)
@@ -417,12 +491,19 @@ class WebDavClient(
         return listDirectoryResult(sanitizeRemotePath(remotePath)).getOrDefault(emptyList())
     }
 
+    private enum class WsUploadOutcome {
+        SUCCEEDED,
+        CONNECT_FAILED,
+        TRANSFER_FAILED
+    }
+
     private suspend fun uploadFileViaWebSocket(
         localFile: File,
         cleanPath: String,
         onProgress: ((Float) -> Unit)? = null
-    ): Boolean {
-        val wsUrl = buildWebSocketUploadUrl(baseUrl) ?: return false
+    ): WsUploadOutcome {
+        val advertisedPort = wsPortsByBaseUrl[baseUrl.trim().trimEnd('/')] ?: WS_UPLOAD_PORT
+        val wsUrl = buildWebSocketUploadUrl(baseUrl, advertisedPort) ?: return WsUploadOutcome.CONNECT_FAILED
         val parentDir = cleanPath.substringBeforeLast('/', "/")
         val targetDir = if (parentDir.isEmpty()) "/" else parentDir
         val targetFileName = cleanPath.substringAfterLast('/').ifBlank { localFile.name }
@@ -504,28 +585,30 @@ class WebDavClient(
             }
         })
 
+        var opened = false
         try {
-            val opened = withTimeoutOrNull(WS_CONNECT_TIMEOUT_MS) { openDeferred.await() } == true
+            opened = withTimeoutOrNull(WS_CONNECT_TIMEOUT_MS) { openDeferred.await() } == true
             if (!opened || wsFailed.get() || wsClosed.get()) {
                 SafeLogger.d(tag, "WS port 81 connect failed/timed out (${wsErrorMsg.get()}), falling back to HTTP /upload")
                 webSocket.cancel()
-                return false
+                return WsUploadOutcome.CONNECT_FAILED
             }
 
             val startFrame = formatWsStartFrame(targetFileName, fileSize, targetDir)
             if (!webSocket.send(startFrame)) {
                 webSocket.cancel()
-                return false
+                return WsUploadOutcome.TRANSFER_FAILED
             }
 
             val ready = withTimeoutOrNull(WS_READY_TIMEOUT_MS) { readyDeferred.await() } == true
             if (!ready || wsFailed.get() || wsClosed.get()) {
                 SafeLogger.d(tag, "WS READY timeout/error (${wsErrorMsg.get()}), falling back to HTTP /upload")
                 webSocket.cancel()
-                return false
+                return WsUploadOutcome.TRANSFER_FAILED
             }
 
             val buffer = ByteArray(WS_CHUNK_SIZE_BYTES)
+            var lastProgressTickMs = 0L
             localFile.inputStream().use { input ->
                 var read: Int
                 while (input.read(buffer).also { read = it } != -1) {
@@ -541,7 +624,11 @@ class WebDavClient(
                     if (!webSocket.send(buffer.toByteString(0, read))) {
                         throw IOException("WebSocket send returned false")
                     }
-                    resolveWifiManager()?.onTransferProgress()
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastProgressTickMs >= TRANSFER_PROGRESS_THROTTLE_MS) {
+                        lastProgressTickMs = nowMs
+                        resolveWifiManager()?.onTransferProgress()
+                    }
                 }
             }
 
@@ -549,15 +636,18 @@ class WebDavClient(
             if (!done || !wsSucceeded.get()) {
                 SafeLogger.d(tag, "WS DONE timeout/error (${wsErrorMsg.get()}), falling back to HTTP /upload")
                 webSocket.cancel()
-                return false
+                return WsUploadOutcome.TRANSFER_FAILED
             }
 
             SafeLogger.d(tag, "WebSocket upload succeeded")
-            return true
+            return WsUploadOutcome.SUCCEEDED
+        } catch (e: CancellationException) {
+            webSocket.cancel()
+            throw e
         } catch (_: Exception) {
             SafeLogger.d(tag, "WS upload failed, falling back to HTTP /upload")
             webSocket.cancel()
-            return false
+            return if (opened) WsUploadOutcome.TRANSFER_FAILED else WsUploadOutcome.CONNECT_FAILED
         }
     }
 
@@ -572,17 +662,40 @@ class WebDavClient(
         val cleanPath = sanitizeRemotePath(remotePath)
         val wifiMgr = resolveWifiManager()
         wifiMgr?.onTransferStarted()
+        var bytesStreamed = false
+        var uploadCompleted = false
+        var hostUnreachable = false
         try {
-            // 1. Try CrossPoint v2.0 WebSocket Fast Binary Upload (Port 81)
-            if (uploadFileViaWebSocket(localFile, cleanPath, onProgress)) {
-                wifiMgr?.onTransferProgress()
-                return@withContext true
+            // 1. Try CrossPoint v2.0 WebSocket Fast Binary Upload (Port 81 or advertised WS port)
+            val currentBaseUrl = baseUrl
+            var wsConnectFailed = false
+            val cooldownUntil = wsCooldownUntilMsByBaseUrl[currentBaseUrl] ?: 0L
+            if (System.currentTimeMillis() >= cooldownUntil) {
+                when (uploadFileViaWebSocket(localFile, cleanPath, onProgress)) {
+                    WsUploadOutcome.SUCCEEDED -> {
+                        wsCooldownUntilMsByBaseUrl.remove(currentBaseUrl)
+                        wifiMgr?.onTransferProgress()
+                        uploadCompleted = true
+                        return@withContext true
+                    }
+                    WsUploadOutcome.CONNECT_FAILED -> {
+                        wsConnectFailed = true
+                    }
+                    WsUploadOutcome.TRANSFER_FAILED -> {
+                        wsCooldownUntilMsByBaseUrl[currentBaseUrl] = System.currentTimeMillis() + WS_FAILURE_COOLDOWN_MS
+                    }
+                }
             }
+
+            val uploadClient = client.newBuilder()
+                .readTimeout(90, TimeUnit.SECONDS)
+                .writeTimeout(90, TimeUnit.SECONDS)
+                .build()
 
             // 2. Fallback to native CrossPoint HTTP upload endpoint (/upload?dir=<targetDir>&overwrite=1)
             var nativeException: Exception? = null
             try {
-                val uploadUrl = buildHttpUploadUrl(baseUrl, cleanPath)
+                val uploadUrl = buildHttpUploadUrl(currentBaseUrl, cleanPath)
 
                 val targetFileName = cleanPath.substringAfterLast('/')
                 val uploadFileName = if (targetFileName.isNotBlank()) targetFileName else localFile.name
@@ -595,12 +708,18 @@ class WebDavClient(
                         val buffer = ByteArray(8192)
                         var uploaded = 0L
                         val total = localFile.length()
+                        var lastProgressTickMs = 0L
                         localFile.inputStream().use { input ->
                             var read: Int
                             while (input.read(buffer).also { read = it } != -1) {
+                                bytesStreamed = true
                                 sink.write(buffer, 0, read)
                                 uploaded += read
-                                wifiMgr?.onTransferProgress()
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastProgressTickMs >= TRANSFER_PROGRESS_THROTTLE_MS) {
+                                    lastProgressTickMs = nowMs
+                                    wifiMgr?.onTransferProgress()
+                                }
                                 if (total > 0) {
                                     onProgress?.invoke(uploaded.toFloat() / total)
                                 }
@@ -619,14 +738,25 @@ class WebDavClient(
                     .post(multipartBody)
                     .build()
 
-                client.newCall(request).execute().use { response ->
+                uploadClient.newCall(request).execute().use { response ->
                     if (response.isSuccessful) {
+                        if (wsConnectFailed) {
+                            wsCooldownUntilMsByBaseUrl[currentBaseUrl] = System.currentTimeMillis() + WS_FAILURE_COOLDOWN_MS
+                        }
                         wifiMgr?.onTransferProgress()
                         SafeLogger.d(tag, "Native /upload succeeded")
+                        uploadCompleted = true
                         return@withContext true
                     }
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (isHostUnreachableException(e)) {
+                    hostUnreachable = true
+                    SafeLogger.w(tag, "Native /upload host unreachable; aborting upload fast", e)
+                    wifiMgr?.reportDeviceUnreachable()
+                    return@withContext false
+                }
                 nativeException = e
                 SafeLogger.d(tag, "Native /upload failed, falling back to WebDAV PUT: ${e.message}")
             }
@@ -635,7 +765,7 @@ class WebDavClient(
             val encodedPath = cleanPath.split("/").joinToString("/") { segment ->
                 if (segment.isEmpty()) "" else URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
             }
-            val url = "$baseUrl$encodedPath"
+            val url = "$currentBaseUrl$encodedPath"
             try {
                 val mediaType = when {
                     localFile.name.endsWith(".epub", true) -> "application/epub+zip".toMediaType()
@@ -651,13 +781,19 @@ class WebDavClient(
                         val buffer = ByteArray(8192)
                         var uploaded = 0L
                         val total = localFile.length()
+                        var lastProgressTickMs = 0L
 
                         localFile.inputStream().use { input ->
                             var read: Int
                             while (input.read(buffer).also { read = it } != -1) {
+                                bytesStreamed = true
                                 sink.write(buffer, 0, read)
                                 uploaded += read
-                                wifiMgr?.onTransferProgress()
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastProgressTickMs >= TRANSFER_PROGRESS_THROTTLE_MS) {
+                                    lastProgressTickMs = nowMs
+                                    wifiMgr?.onTransferProgress()
+                                }
                                 if (total > 0) {
                                     onProgress?.invoke(uploaded.toFloat() / total)
                                 }
@@ -671,21 +807,36 @@ class WebDavClient(
                     .put(requestBody)
                     .build()
 
-                client.newCall(request).execute().use { response ->
+                uploadClient.newCall(request).execute().use { response ->
                     val success = response.code in 200..299
                     if (success) {
+                        if (wsConnectFailed) {
+                            wsCooldownUntilMsByBaseUrl[currentBaseUrl] = System.currentTimeMillis() + WS_FAILURE_COOLDOWN_MS
+                        }
                         wifiMgr?.onTransferProgress()
+                        uploadCompleted = true
                     }
                     SafeLogger.d(tag, "WebDAV PUT returned ${response.code}, success: $success")
                     success
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (isHostUnreachableException(e)) {
+                    hostUnreachable = true
+                }
                 SafeLogger.e(tag, "Failed to upload file via WebDAV PUT", e)
                 notifyIfUnreachable(e)
                 nativeException?.let { notifyIfUnreachable(it) }
                 false
             }
         } finally {
+            if (!uploadCompleted && bytesStreamed && !hostUnreachable) {
+                withContext(NonCancellable) {
+                    try {
+                        deleteFile(cleanPath)
+                    } catch (_: Exception) {}
+                }
+            }
             wifiMgr?.onTransferFinished()
         }
     }
@@ -699,14 +850,21 @@ class WebDavClient(
         onProgress: ((Float) -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val cleanPath = sanitizeRemotePath(remotePath)
+        val wifiMgr = resolveWifiManager()
+        wifiMgr?.onTransferStarted()
+        val downloadClient = client.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(90, TimeUnit.SECONDS)
+            .build()
 
+        try {
         // 1. Try native CrossPoint download endpoint (/download?path=<cleanPath>)
         var nativeException: Exception? = null
         try {
             val encodedPath = URLEncoder.encode(cleanPath, "UTF-8")
             val downloadUrl = "$baseUrl/download?path=$encodedPath"
             val request = Request.Builder().url(downloadUrl).get().build()
-            client.newCall(request).execute().use { response ->
+            downloadClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
                     val body = response.body
                     if (body != null) {
@@ -715,6 +873,7 @@ class WebDavClient(
                             throw IOException("Downloaded file exceeds 100 MB safety limit")
                         }
                         destinationFile.parentFile?.mkdirs()
+                        var lastProgressTickMs = 0L
                         body.byteStream().use { input ->
                             destinationFile.outputStream().use { output ->
                                 val buffer = ByteArray(8192)
@@ -726,19 +885,26 @@ class WebDavClient(
                                         throw IOException("Downloaded file exceeds 100 MB safety limit")
                                     }
                                     output.write(buffer, 0, read)
-                                    resolveWifiManager()?.onTransferProgress()
+                                    val nowMs = System.currentTimeMillis()
+                                    if (nowMs - lastProgressTickMs >= TRANSFER_PROGRESS_THROTTLE_MS) {
+                                        lastProgressTickMs = nowMs
+                                        wifiMgr?.onTransferProgress()
+                                    }
                                     if (totalLength > 0) {
                                         onProgress?.invoke(downloaded.toFloat() / totalLength)
                                     }
                                 }
                             }
                         }
-                        resolveWifiManager()?.onTransferProgress()
+                        wifiMgr?.onTransferProgress()
                         SafeLogger.d(tag, "Native /download succeeded")
                         return@withContext true
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            try { destinationFile.delete() } catch (_: Exception) {}
+            throw e
         } catch (e: Exception) {
             try { destinationFile.delete() } catch (_: Exception) {}
             nativeException = e
@@ -752,7 +918,7 @@ class WebDavClient(
         val url = "$baseUrl$encodedPathSegments"
         try {
             val request = Request.Builder().url(url).get().build()
-            client.newCall(request).execute().use { response ->
+            downloadClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     SafeLogger.e(tag, "WebDAV GET failed with HTTP ${response.code}")
                     return@withContext false
@@ -765,6 +931,7 @@ class WebDavClient(
                 }
                 destinationFile.parentFile?.mkdirs()
 
+                var lastProgressTickMs = 0L
                 body.byteStream().use { input ->
                     destinationFile.outputStream().use { output ->
                         val buffer = ByteArray(8192)
@@ -776,23 +943,33 @@ class WebDavClient(
                                 throw IOException("Downloaded file exceeds 100 MB safety limit")
                             }
                             output.write(buffer, 0, read)
-                            resolveWifiManager()?.onTransferProgress()
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastProgressTickMs >= TRANSFER_PROGRESS_THROTTLE_MS) {
+                                lastProgressTickMs = nowMs
+                                wifiMgr?.onTransferProgress()
+                            }
                             if (totalLength > 0) {
                                 onProgress?.invoke(downloaded.toFloat() / totalLength)
                             }
                         }
                     }
                 }
-                resolveWifiManager()?.onTransferProgress()
+                wifiMgr?.onTransferProgress()
                 SafeLogger.d(tag, "WebDAV GET download succeeded")
                 true
             }
+        } catch (e: CancellationException) {
+            try { destinationFile.delete() } catch (_: Exception) {}
+            throw e
         } catch (e: Exception) {
             try { destinationFile.delete() } catch (_: Exception) {}
             SafeLogger.e(tag, "Failed to download file via WebDAV GET", e)
             notifyIfUnreachable(e)
             nativeException?.let { notifyIfUnreachable(it) }
             false
+        }
+        } finally {
+            wifiMgr?.onTransferFinished()
         }
     }
 
@@ -813,11 +990,18 @@ class WebDavClient(
             val request = Request.Builder().url(deleteUrl).post(formBody).build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    nativeApiSupportedByHost[baseUrl] = true
                     resolveWifiManager()?.onTransferProgress()
                     SafeLogger.d(tag, "Native /delete succeeded")
                     return@withContext true
                 }
+                if (response.code == 404 && nativeApiSupportedByHost[baseUrl] == true) {
+                    resolveWifiManager()?.onTransferProgress()
+                    return@withContext true
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             nativeException = e
             SafeLogger.d(tag, "Native /delete failed, falling back to WebDAV DELETE: ${e.message}")
@@ -838,6 +1022,8 @@ class WebDavClient(
                 SafeLogger.d(tag, "WebDAV DELETE returned ${response.code}, success: $success")
                 success
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             SafeLogger.e(tag, "Failed to delete remote file via WebDAV DELETE", e)
             notifyIfUnreachable(e)
@@ -866,6 +1052,8 @@ class WebDavClient(
             client.newCall(request).execute().use { response ->
                 response.isSuccessful
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             notifyIfUnreachable(e)
             false
@@ -887,6 +1075,8 @@ class WebDavClient(
             client.newCall(request).execute().use { response ->
                 response.isSuccessful
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             notifyIfUnreachable(e)
             false
@@ -906,13 +1096,19 @@ class WebDavClient(
             val request = Request.Builder().url(url).get().build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    nativeApiSupportedByHost[baseUrl] = true
                     val str = response.body?.let { EInkImageOptimizer.readBoundedString(it, 5L * 1024 * 1024) }
                     if (str != null) {
                         resolveWifiManager()?.onTransferProgress()
                         return@withContext str
                     }
                 }
+                if (response.code == 404 && nativeApiSupportedByHost[baseUrl] == true) {
+                    return@withContext null
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             nativeException = e
         }
@@ -930,6 +1126,8 @@ class WebDavClient(
                     response.body?.let { EInkImageOptimizer.readBoundedString(it, 5L * 1024 * 1024) }
                 } else null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             notifyIfUnreachable(e)
             nativeException?.let { notifyIfUnreachable(it) }
@@ -976,6 +1174,9 @@ class WebDavClient(
     private fun parsePropfindXml(xml: String, requestPath: String): List<RemoteDavItem> {
         val items = mutableListOf<RemoteDavItem>()
         val parser = Xml.newPullParser()
+        try {
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        } catch (_: Exception) {}
         parser.setInput(StringReader(xml))
 
         var eventType = parser.eventType
@@ -1007,7 +1208,20 @@ class WebDavClient(
                 XmlPullParser.END_TAG -> {
                     if (tagName.endsWith("response")) {
                         currentHref?.let { href ->
-                            val decodedHref = java.net.URLDecoder.decode(href, "UTF-8")
+                            val rawPathOnly = if (href.startsWith("http://", ignoreCase = true) || href.startsWith("https://", ignoreCase = true)) {
+                                try {
+                                    URI(href).rawPath ?: href
+                                } catch (_: Exception) {
+                                    href
+                                }
+                            } else {
+                                href
+                            }
+                            val decodedHref = try {
+                                java.net.URLDecoder.decode(rawPathOnly.replace("+", "%2B"), "UTF-8")
+                            } catch (_: IllegalArgumentException) {
+                                rawPathOnly
+                            }
                             val cleanHref = sanitizeRemotePath(decodedHref)
 
                             // Ignore the directory itself

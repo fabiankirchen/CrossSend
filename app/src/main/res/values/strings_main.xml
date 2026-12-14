@@ -57,7 +57,6 @@
     <!-- Toolbar -->
     <string name="toolbar_add_content">Add</string>
     <string name="toolbar_rss_feeds">RSS Feeds</string>
-    <string name="toolbar_device_settings">Device &amp; Connection Settings</string>
     <string name="toolbar_sync_pending" tools:ignore="PluralsCandidate">Sync (%1$d new)</string>
     <string name="toolbar_synced_tap">Synced – Tap to reconcile</string>
     <string name="toolbar_connect_crosspoint">Connect to CrossPoint</string>
@@ -66,20 +65,30 @@
     <string name="toolbar_action_import_file_desc">Add e-books or documents from storage</string>
     <string name="toolbar_action_add_url">Enter Web Link</string>
     <string name="toolbar_action_add_url_desc">Download webpage as E-Ink EPUB or Original Layout (XTCH)</string>
+    <string name="toolbar_action_paste_url">Add copied link</string>
+    <string name="toolbar_action_paste_url_detected">Link detected in clipboard — tap to import</string>
+    <string name="toolbar_action_paste_url_desc">Read clipboard on tap and import URL</string>
+    <string name="date_just_now">Just now</string>
+    <string name="date_minutes_ago">%1$dm ago</string>
+    <string name="date_hours_ago">%1$dh ago</string>
+    <string name="date_today">Today</string>
+    <string name="date_yesterday">Yesterday</string>
     <string name="toolbar_action_add_note">Write Quick Note</string>
     <string name="toolbar_action_add_note_desc">Save text or thoughts directly as an article</string>
     <string name="toolbar_action_send_sleepscreen">Send Sleep Screen Image</string>
     <string name="toolbar_action_send_sleepscreen_desc">Transfer image as 1-bit E-Ink lock screen (X4, X3, Boox Picco etc.)</string>
 
     <!-- Document Cards -->
-    <string name="card_status_synced">On CrossPoint</string>
+    <string name="card_status_synced">Sent</string>
+    <string name="card_status_processing">Loading…</string>
     <string name="card_status_pending">Waiting to sync</string>
     <string name="card_status_uploading">Uploading… %1$d%%</string>
     <string name="card_status_failed">Error</string>
     <string name="card_status_deleting">Deleting…</string>
     <string name="card_status_archived">Archived</string>
     <string name="card_action_delete">Delete</string>
-    <string name="card_cover_status_synced">On Reader</string>
+    <string name="card_cover_status_synced">Sent</string>
+    <string name="card_cover_status_processing">Loading…</string>
     <string name="card_cover_status_pending">Waiting</string>
     <string name="card_cover_status_deleting">Deleting…</string>
 
@@ -92,28 +101,23 @@
     <string name="preview_share_document">Share document</string>
     <string name="preview_action_share">Share</string>
     <string name="preview_by_author">By: %1$s</string>
-    <string name="preview_status_synced">On CrossPoint Reader</string>
-    <string name="preview_status_pending">Waiting to sync</string>
-    <string name="preview_status_failed">Sync failed</string>
-    <string name="preview_status_deleting">Deleting…</string>
-    <string name="preview_status_in_archive">In 90-day archive</string>
+    <string name="doc_type_article">Article</string>
+    <string name="doc_type_book">Book</string>
+    <string name="doc_type_note">Note</string>
+    <string name="doc_type_sleep">Sleep Screen</string>
     <string name="preview_label_excerpt">Text Excerpt:</string>
     <string name="preview_loading_content">Loading content…</string>
     <string name="preview_no_text_available">No preview text available.</string>
-    <string name="preview_source_format">Source: %1$s</string>
 
     <!-- WebView Dialog -->
     <string name="webview_default_title">Web Article</string>
     <string name="webview_close">Close</string>
+    <string name="webview_open_in_browser">Open in browser</string>
     <string name="webview_import_button">Import article</string>
     <string name="webview_rerender_xtch_button">Done &amp; re-render</string>
-    <string name="webview_login_hint">Sign in once. Your session will remain saved for future articles.</string>
-    <string name="webview_xtch_session_hint">Accept cookies or sign in — your session stays saved. Tap \"Done &amp; re-render\" once the article is clean.</string>
-    <string name="webview_third_party_cookies">3rd-party cookies</string>
     <string name="webview_processing_toast">Processing article…</string>
 
     <!-- Quick Connection Settings Dialog -->
-    <string name="conn_dialog_title">CrossPoint &amp; Wi-Fi Connection</string>
     <string name="conn_dialog_desc">Adjust the Wi-Fi name (for CrossPoint AP or forks) and your reader\'s WebDAV address:</string>
     <string name="conn_ssid_label">Wi-Fi Name / SSID (or Prefix)</string>
     <string name="conn_ssid_placeholder">e.g. CrossPlay, CrossPoint or custom</string>
@@ -126,11 +130,18 @@
     <string name="conn_scan_lan">Scan local network</string>
     <string name="conn_chip_ap_ip">192.168.4.1 (AP)</string>
     <string name="conn_button_connect">Connect</string>
-    <string name="conn_button_cancel">Cancel</string>
+    <string name="conn_trust_reader_title">New CrossPoint Reader Found</string>
+    <string name="conn_trust_reader_body">Only connect and sync documents if you recognize this reader on your current Wi-Fi network:\n\n%1$s</string>
+    <string name="conn_trust_reader_confirm">Trust &amp; Connect</string>
+    <string name="conn_trust_reader_dismiss">Ignore</string>
 
     <!-- Original Website Layout (XTCH) & Navigation -->
     <string name="proc_progress_rendering_layout">Rendering original layout (XTCH)…</string>
     <string name="proc_error_xtch_failed">Original layout rendering failed.</string>
+    <string name="proc_error_interrupted">Rendering was interrupted. Tap to retry or open in browser.</string>
+    <string name="proc_error_xtch_timeout">Page rendering timed out. Open in browser to save manually.</string>
+    <string name="preview_processing_title">Article is still loading…</string>
+    <string name="preview_processing_hint">You can wait here or open the page in the in-app browser to save it manually.</string>
     <plurals name="proc_preview_xtch_summary">
         <item quantity="one">Original Layout (XTCH) · %1$d page · %2$d×%3$d px</item>
         <item quantity="other">Original Layout (XTCH) · %1$d pages · %2$d×%3$d px</item>
@@ -159,23 +170,19 @@
     <string name="preview_mode_reader">Reading View (EPUB)</string>
     <string name="preview_mode_original">Original Layout (XTCH)</string>
     <string name="preview_mode_switching">Updating format &amp; domain rule…</string>
-    <string name="preview_mode_target_resolution">Target: %1$d×%2$d · %3$s (saved for %4$s)</string>
+    <string name="preview_mode_target_device">Device: %1$s</string>
     <string name="preview_mode_switch_failed">Could not re-download article in selected mode.</string>
     <string name="preview_xtch_pages_title">E-Ink Page Preview (%1$d/%2$d)</string>
+    <string name="preview_epub_settings_synced">Matches synced reader settings</string>
+    <string name="preview_epub_settings_default">CrossPoint default typography</string>
     <string name="preview_xtch_prev_page">Previous page</string>
     <string name="preview_xtch_next_page">Next page</string>
     <string name="preview_xtch_fullscreen">Fullscreen preview</string>
     <string name="preview_open_in_app_browser">Open in app browser (Cookies &amp; Login)</string>
     <string name="preview_rerender_xtch">Re-render layout</string>
 
-    <!-- Local Network Permission & Privacy Notice -->
+    <!-- Local Network Permission -->
     <string name="wifi_error_local_network_permission">Local network permission is required to find and connect to CrossPoint.</string>
-    <string name="settings_section_privacy">About &amp; Privacy Notice</string>
-    <string name="settings_privacy_summary">CrossSend works completely locally without user accounts, analytics, or third-party servers.</string>
-    <string name="settings_privacy_button">View Privacy Notice</string>
-    <string name="settings_privacy_dialog_title">Privacy Notice</string>
-    <string name="settings_privacy_dialog_body">• Local-only storage: Your library, feeds, and domain rules are stored exclusively in a local Room database on your device.\n\n• No tracking or ads: CrossSend contains no telemetry, analytics, crash trackers, or advertising SDKs.\n\n• Cloud backups disabled: Private databases, preferences, and WebView login cookies are excluded from Android cloud and device backups.\n\n• Direct device transfer: Documents and sleep screens are transferred directly to your CrossPoint reader over your local Wi-Fi or reader hotspot without intermediate servers.\n\n• Direct web &amp; RSS fetches: Web articles and RSS feeds are fetched directly via HTTPS from the sources you choose.</string>
-    <string name="settings_privacy_dialog_close">Close</string>
 
     <!-- Sync Manager -->
     <string name="sync_status_checking_connection">Checking connection to CrossPoint…</string>
@@ -194,17 +201,17 @@
     <!-- Sort & Validation -->
     <string name="error_invalid_local_device_url">Invalid local device address. Enter a local IP (e.g. 192.168.1.50) or .local host.</string>
     <string name="main_sort_order">Sort order</string>
+    <string name="main_sort_recently_added">Recently added</string>
     <string name="main_sort_newest">Newest first</string>
     <string name="main_sort_oldest">Oldest first</string>
     <string name="main_sort_title">Title (A–Z)</string>
 
     <!-- Browser Sessions, Diagnostics & App Version -->
-    <string name="settings_section_browser_diagnostics">Browser Sessions &amp; Diagnostics</string>
     <string name="settings_clear_cookies">Clear Website Logins &amp; Cookies</string>
     <string name="settings_clear_cookies_desc">Sign out of paywalled or logged-in sites saved in the internal browser.</string>
     <string name="settings_cookies_cleared">Browser cookies cleared</string>
     <string name="settings_debug_dumps_title">Capture Conversion Debug Dumps</string>
-    <string name="settings_debug_dumps_desc">Store temporary HTML/XTCH logs in app cache for troubleshooting.</string>
+    <string name="settings_debug_dumps_desc">Store temporary redacted HTML/text logs in app cache for troubleshooting.</string>
     <string name="settings_clear_debug_dumps">Clear Debug Dumps</string>
     <string name="settings_debug_dumps_cleared">Debug dumps deleted</string>
     <string name="settings_app_version_label">App Version</string>
@@ -242,24 +249,8 @@
     <string name="main_empty_action_feeds">Feeds</string>
     <string name="preview_sync_error_title">Transfer error</string>
 
-    <!-- Redesigned App Settings: Presets, Mini E-Ink Preview, Workflow & Storage -->
-    <string name="settings_section_presets">Reading Presets &amp; Preview</string>
-    <string name="settings_preset_reading_focus">Reading Focus</string>
-    <string name="settings_preset_magazine">Magazine</string>
-    <string name="settings_preset_original_layout">Original Layout</string>
-    <string name="settings_preset_custom">Custom</string>
-    <string name="settings_preview_eink_label">Live E-Ink Preview</string>
-    <string name="settings_preview_badge_epub">EPUB · %1$d px · %2$d%%</string>
-    <string name="settings_preview_badge_xtch">XTCH · %1$d×%2$d · %3$d%% Zoom</string>
-    <string name="settings_preview_sample_title">Quiet Reading on E-Ink</string>
-    <string name="settings_preview_sample_body">Clean typography, calibrated contrast and gentle margins keep long articles effortless on any screen.</string>
-
-    <string name="settings_section_format_conversion">Format &amp; Conversion</string>
+    <!-- Redesigned App Settings: Format, Workflow & Storage -->
     <string name="settings_default_format_label">Default article format</string>
-    <string name="settings_epub_typography_label">EPUB Typography</string>
-    <string name="settings_slider_font_scale">Text size: %1$d%%</string>
-    <string name="settings_slider_line_height">Line spacing: %1$.2f</string>
-    <string name="settings_slider_margins">Page margins: %1$.2f em</string>
     <string name="settings_image_optimization_label">E-Ink Image Compression</string>
     <string name="settings_slider_image_res">Max resolution: %1$d px</string>
     <string name="settings_slider_jpeg_quality">JPEG quality: %1$d%%</string>
@@ -290,4 +281,35 @@
     <string name="settings_theme_system">System</string>
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_dark">Dark</string>
+
+    <!-- M3 Expressive Main Screen & Card Actions -->
+    <string name="main_menu_filter_sort_view">Filter, sort &amp; view</string>
+    <string name="main_menu_section_filter">Filter</string>
+    <string name="main_menu_section_view">View</string>
+    <string name="main_clear_filter">Clear filter</string>
+    <string name="card_action_more">More options</string>
+    <string name="card_action_select">Select</string>
+    <string name="toolbar_app_settings">App settings</string>
+    <string name="main_a11y_filter_active">Filters active</string>
+    <string name="main_a11y_connected_dot">Reader connected</string>
+    <string name="settings_a11y_live_preview">E-Ink live preview: font size %1$d pt, line height %2$s</string>
+    <string name="settings_sample_page_counter">3 / 8</string>
+    <string name="device_trust_firmware">Firmware: %1$s</string>
+    <string name="device_trust_mac">MAC: %1$s</string>
+    <string name="settings_show_card_delete_title">Show delete button on cards</string>
+    <string name="settings_show_card_delete_desc">Display a direct delete button under card titles. Otherwise delete via long-press, swipe, or menu.</string>
+    <string name="preview_cd_back">Back</string>
+    <string name="share_staging_files">Preparing file…</string>
+    <string name="share_sleepscreen_locked_folder">Lock screen target: %1$s</string>
+    <plurals name="share_pdf_pages_badge">
+        <item quantity="one">PDF · %1$d page</item>
+        <item quantity="other">PDF · %1$d pages</item>
+    </plurals>
+    <string name="a11y_expanded">Expanded</string>
+    <string name="a11y_collapsed">Collapsed</string>
+    <string name="settings_notifications_denied_title">Notifications disabled</string>
+    <string name="settings_notifications_denied_desc">Enable notifications in system settings to see background share and sync progress.</string>
+    <string name="settings_notifications_open_settings">Open Settings</string>
+    <string name="archive_cd_clear_all">Clear entire archive</string>
+    <string name="preview_xtch_page_label">Page %1$d of %2$d</string>
 </resources>

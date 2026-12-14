@@ -5,9 +5,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -20,6 +20,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
@@ -51,24 +52,30 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIntent(intent)
-
-        val missingPermissions = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            if (Build.VERSION.SDK_INT >= 37 &&
-                checkSelfPermission(PERMISSION_ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
-            ) {
-                add(PERMISSION_ACCESS_LOCAL_NETWORK)
-            }
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
         }
-        if (missingPermissions.isNotEmpty()) {
-            permissionLauncher.launch(missingPermissions.toTypedArray())
+
+        val permPrefs = getSharedPreferences("crosspoint_prefs", MODE_PRIVATE)
+        if (!permPrefs.getBoolean("initial_permissions_prompted", false)) {
+            val missingPermissions = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                if (Build.VERSION.SDK_INT >= 37 &&
+                    checkSelfPermission(PERMISSION_ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(PERMISSION_ACCESS_LOCAL_NETWORK)
+                }
+            }
+            permPrefs.edit().putBoolean("initial_permissions_prompted", true).apply()
+            if (missingPermissions.isNotEmpty()) {
+                permissionLauncher.launch(missingPermissions.toTypedArray())
+            }
         }
 
         val app = application as CrossSendApp
@@ -80,12 +87,75 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.LIGHT -> false
                 AppThemeMode.DARK -> true
             }
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    ) { darkTheme },
+                    navigationBarStyle = SystemBarStyle.auto(
+                        android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF),
+                        android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
+                    ) { darkTheme }
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isNavigationBarContrastEnforced = false
+                }
+                onDispose {}
+            }
             CrossSendTheme(darkTheme = darkTheme) {
                 val resources = LocalResources.current
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    val pendingDiscoveredReader by app.wifiManager.pendingDiscoveredReader.collectAsStateWithLifecycle()
                     val pendingWebReq by app.pendingWebViewRequest.collectAsStateWithLifecycle()
 
                     CrossSendNavHost()
+
+                    pendingDiscoveredReader?.let { candidate ->
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { app.wifiManager.dismissDiscoveredReader() },
+                            title = {
+                                androidx.compose.material3.Text(
+                                    androidx.compose.ui.res.stringResource(R.string.conn_trust_reader_title)
+                                )
+                            },
+                            text = {
+                                val details = buildList {
+                                    add(candidate.displayName)
+                                    add(candidate.baseUrl.removePrefix("http://").removePrefix("https://"))
+                                    candidate.firmwareVersion?.takeIf { it.isNotBlank() }?.let {
+                                        add(resources.getString(R.string.device_trust_firmware, it))
+                                    }
+                                    candidate.hardwareMac?.takeIf { it.isNotBlank() }?.let {
+                                        add(resources.getString(R.string.device_trust_mac, it))
+                                    }
+                                }.joinToString("\n")
+                                androidx.compose.material3.Text(
+                                    androidx.compose.ui.res.stringResource(R.string.conn_trust_reader_body, details)
+                                )
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.Button(
+                                    onClick = { app.wifiManager.trustAndConnectDiscoveredReader(candidate, app.webDavClient) },
+                                    shapes = androidx.compose.material3.ButtonDefaults.shapes()
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        androidx.compose.ui.res.stringResource(R.string.conn_trust_reader_confirm)
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(
+                                    onClick = { app.wifiManager.dismissDiscoveredReader() },
+                                    shapes = androidx.compose.material3.ButtonDefaults.shapes()
+                                ) {
+                                    androidx.compose.material3.Text(
+                                        androidx.compose.ui.res.stringResource(R.string.conn_trust_reader_dismiss)
+                                    )
+                                }
+                            }
+                        )
+                    }
 
                     pendingWebReq?.let { req ->
                         ArticleWebViewDialog(
@@ -129,6 +199,32 @@ class MainActivity : ComponentActivity() {
                                                 app.rerenderingDocId.value = null
                                             }
                                         }
+                                    } else if (req.existingDocId != null) {
+                                        val existing = app.database.documentDao().getById(req.existingDocId)
+                                        val fallbackUrl = normalizeHttpToHttps(existing?.sourceUrl ?: req.url)
+                                        val targetUrl = if (EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedFinalUrl)) {
+                                            normalizedFinalUrl
+                                        } else {
+                                            fallbackUrl
+                                        }
+                                        val wantsOriginal = existing?.renderMode == RenderMode.ORIGINAL_LAYOUT ||
+                                            (EInkImageOptimizer.isSafeHttpsExternalUrl(targetUrl) &&
+                                                app.documentProcessor.resolveRenderModeForUrl(targetUrl) == RenderMode.ORIGINAL_LAYOUT)
+                                        if (wantsOriginal && EInkImageOptimizer.isSafeHttpsExternalUrl(targetUrl)) {
+                                            app.documentProcessor.processWebUrlOriginalLayout(
+                                                url = targetUrl,
+                                                fallbackTitle = existing?.title ?: req.title,
+                                                author = existing?.author,
+                                                existingDoc = existing
+                                            )
+                                        } else {
+                                            app.documentProcessor.processHtmlContent(
+                                                html = html,
+                                                baseUrl = targetUrl,
+                                                subject = existing?.title ?: req.title,
+                                                existingDoc = existing
+                                            )
+                                        }
                                     } else if (EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedFinalUrl) &&
                                         app.documentProcessor.resolveRenderModeForUrl(normalizedFinalUrl) == RenderMode.ORIGINAL_LAYOUT
                                     ) {
@@ -165,9 +261,13 @@ class MainActivity : ComponentActivity() {
         if (token == CrossSendApp.INTERNAL_NOTIFICATION_TOKEN && !rawWebUrl.isNullOrBlank()) {
             val normalizedWebUrl = normalizeHttpToHttps(rawWebUrl)
             if (EInkImageOptimizer.isSafeHttpsExternalUrl(normalizedWebUrl)) {
+                val docId = intent.getLongExtra(EXTRA_DOC_ID, -1L).takeIf { it > 0L }
+                val isOriginalLayout = intent.getBooleanExtra(EXTRA_IS_ORIGINAL_LAYOUT, false)
                 (application as? CrossSendApp)?.pendingWebViewRequest?.value = WebArticleLoginRequest(
                     url = normalizedWebUrl,
-                    title = intent.getStringExtra(EXTRA_WEBVIEW_TITLE)
+                    title = intent.getStringExtra(EXTRA_WEBVIEW_TITLE),
+                    rerenderOriginalLayoutDocId = if (isOriginalLayout) docId else null,
+                    existingDocId = docId
                 )
             }
         }
@@ -175,82 +275,99 @@ class MainActivity : ComponentActivity() {
 
     private fun normalizeHttpToHttps(rawUrl: String): String {
         val trimmed = rawUrl.trim()
-        return if (trimmed.startsWith("http://", ignoreCase = true)) {
-            DocumentProcessor.normalizeExternalHttpsUrl(trimmed)
+        val stripTracking = (application as? CrossSendApp)?.settingsRepository?.settings?.value?.stripTrackingParams ?: true
+        return if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            DocumentProcessor.normalizeExternalHttpsUrl(trimmed, stripTracking = stripTracking)
         } else {
             trimmed
         }
     }
 
     companion object {
-        private const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val PERMISSION_ACCESS_LOCAL_NETWORK = Manifest.permission.ACCESS_LOCAL_NETWORK
         const val EXTRA_INTERNAL_TOKEN = "extra_internal_token"
         const val EXTRA_WEBVIEW_URL = "com.crosssend.app.EXTRA_WEBVIEW_URL"
         const val EXTRA_WEBVIEW_TITLE = "com.crosssend.app.EXTRA_WEBVIEW_TITLE"
+        const val EXTRA_DOC_ID = "com.crosssend.app.EXTRA_DOC_ID"
+        const val EXTRA_IS_ORIGINAL_LAYOUT = "com.crosssend.app.EXTRA_IS_ORIGINAL_LAYOUT"
     }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun CrossSendNavHost() {
+fun CrossSendNavHost(
+    modifier: Modifier = Modifier
+) {
     val navController = rememberNavController()
     val spatialOffsetSpec = MaterialTheme.motionScheme.defaultSpatialSpec<androidx.compose.ui.unit.IntOffset>()
     val spatialFloatSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+    val effectsSpec = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
 
     NavHost(
         navController = navController,
         startDestination = "main",
+        modifier = modifier,
         enterTransition = {
             slideInHorizontally(
                 initialOffsetX = { (it * 0.18f).toInt() },
                 animationSpec = spatialOffsetSpec
-            ) + fadeIn(tween(250))
+            ) + fadeIn(effectsSpec)
         },
         exitTransition = {
             scaleOut(
                 targetScale = 0.96f,
                 animationSpec = spatialFloatSpec
-            ) + fadeOut(tween(200))
+            ) + fadeOut(effectsSpec)
         },
         popEnterTransition = {
             scaleIn(
                 initialScale = 0.96f,
                 animationSpec = spatialFloatSpec
-            ) + fadeIn(tween(250))
+            ) + fadeIn(effectsSpec)
         },
         popExitTransition = {
             slideOutHorizontally(
                 targetOffsetX = { it },
                 animationSpec = spatialOffsetSpec
-            ) + fadeOut(tween(200))
+            ) + fadeOut(effectsSpec)
         }
     ) {
         composable("main") {
             MainScreen(
-                onNavigateToFeeds = { navController.navigate("feeds") },
-                onNavigateToDevice = { navController.navigate("device") },
-                onNavigateToSettings = { navController.navigate("app_settings") },
-                onNavigateToArchive = { navController.navigate("archive") }
+                onNavigateToFeeds = {
+                    navController.navigate("feeds") { launchSingleTop = true }
+                },
+                onNavigateToDevice = {
+                    navController.navigate("device") { launchSingleTop = true }
+                },
+                onNavigateToSettings = {
+                    navController.navigate("app_settings") { launchSingleTop = true }
+                },
+                onNavigateToArchive = {
+                    navController.navigate("archive") { launchSingleTop = true }
+                }
             )
         }
         composable("archive") {
             ArchiveScreen(
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.navigateUp() }
             )
         }
         composable("feeds") {
             FeedsScreen(
-                onBack = { navController.popBackStack() }
+                onBack = { navController.navigateUp() }
             )
         }
         composable("device") {
             CrossPointDeviceSettingsScreen(
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.navigateUp() }
             )
         }
         composable("app_settings") {
             AppSettingsScreen(
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.navigateUp() }
             )
         }
     }

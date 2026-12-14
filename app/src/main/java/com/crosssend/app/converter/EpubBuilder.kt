@@ -34,6 +34,8 @@ class EpubBuilder {
         // DOS ZIP epoch starts in 1980; timestamps before 1980 cause OpenJDK ZipOutputStream
         // to emit an extended timestamp extra field on STORED mimetype entries, breaking EPUB OCF.
         private const val DETERMINISTIC_ZIP_TIME_MS = 1_577_880_000_000L
+        private val ILLEGAL_XML_CHARS_REGEX = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFE\\uFFFF]")
+        private val VALID_XHTML_ID_REGEX = Regex("^[A-Za-z_][A-Za-z0-9._:-]*$")
     }
 
     private val isDe: Boolean
@@ -52,6 +54,7 @@ class EpubBuilder {
     fun sanitizeTextForEpub(text: String?): String {
         if (text.isNullOrBlank()) return ""
         return text
+            .replace(ILLEGAL_XML_CHARS_REGEX, "")
             .replace("\uFEFF", "")
             .replace("\u200B", "")
             .replace("\u200C", "")
@@ -111,15 +114,15 @@ class EpubBuilder {
 
             // 1. Parse DOM once, enforce defense-in-depth HTML sanitization, rewrite matched images to
             // local EPUB relative paths with dimensions, and remove any unbundled external images.
-            val normalizedHtml = rewriteAndSanitizeBodyDom(sanitizedHtml, allImages)
+            val bodyDoc = rewriteAndSanitizeBodyDocument(sanitizedHtml, allImages)
 
-            // 2. Parse and chunk content into ~65 KB chapters, splitting at <h2>/<h3> headings when appropriate
+            // 2. Chunk already-parsed DOM into ~65 KB chapters without re-parsing HTML
             val chapters = chunkContentIntoChapters(
                 title = safeTitle,
                 subtitle = safeSubtitle,
                 author = safeAuthor,
                 sourceUrl = sourceUrl,
-                bodyHtml = normalizedHtml,
+                bodyDoc = bodyDoc,
                 wordCount = wordCount,
                 readingTimeMinutes = readingTimeMinutes,
                 publishedDate = publishedDate,
@@ -167,9 +170,50 @@ class EpubBuilder {
 
                 // 7. OEBPS/images
                 for (img in allImages) {
-                    zip.putNextEntry(ZipEntry("OEBPS/${img.relativePath}").apply { time = DETERMINISTIC_ZIP_TIME_MS })
-                    img.localFile.inputStream().use { input ->
-                        input.copyTo(zip)
+                    val entryName = "OEBPS/${img.relativePath}"
+                    val isJpg = img.relativePath.endsWith(".jpg", ignoreCase = true) ||
+                        img.relativePath.endsWith(".jpeg", ignoreCase = true)
+                    if (isJpg) {
+                        val fileSize = img.localFile.length()
+                        val crc32 = CRC32()
+                        if (fileSize <= 256L * 1024L) {
+                            val bytes = img.localFile.readBytes()
+                            crc32.update(bytes)
+                            val jpgEntry = ZipEntry(entryName).apply {
+                                method = ZipEntry.STORED
+                                size = bytes.size.toLong()
+                                compressedSize = bytes.size.toLong()
+                                crc = crc32.value
+                                time = DETERMINISTIC_ZIP_TIME_MS
+                            }
+                            zip.putNextEntry(jpgEntry)
+                            zip.write(bytes)
+                        } else {
+                            val buf = ByteArray(8192)
+                            img.localFile.inputStream().use { input ->
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read == -1) break
+                                    crc32.update(buf, 0, read)
+                                }
+                            }
+                            val jpgEntry = ZipEntry(entryName).apply {
+                                method = ZipEntry.STORED
+                                size = fileSize
+                                compressedSize = fileSize
+                                crc = crc32.value
+                                time = DETERMINISTIC_ZIP_TIME_MS
+                            }
+                            zip.putNextEntry(jpgEntry)
+                            img.localFile.inputStream().use { input ->
+                                input.copyTo(zip)
+                            }
+                        }
+                    } else {
+                        zip.putNextEntry(ZipEntry(entryName).apply { time = DETERMINISTIC_ZIP_TIME_MS })
+                        img.localFile.inputStream().use { input ->
+                            input.copyTo(zip)
+                        }
                     }
                     zip.closeEntry()
                 }
@@ -193,13 +237,19 @@ class EpubBuilder {
 
             true
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             SafeLogger.e("EpubBuilder", "Failed to build EPUB", e)
             false
         }
     }
 
-    private fun rewriteAndSanitizeBodyDom(sanitizedHtml: String, existingImages: List<OptimizedImage>): String {
-        val bodyDoc = Jsoup.parseBodyFragment(sanitizedHtml)
+    internal fun rewriteAndSanitizeBodyDom(sanitizedHtml: String, existingImages: List<OptimizedImage>): String {
+        return rewriteAndSanitizeBodyDocument(sanitizedHtml, existingImages).body().html()
+    }
+
+    internal fun rewriteAndSanitizeBodyDocument(sanitizedHtml: String, existingImages: List<OptimizedImage>): Document {
+        val cleanInput = sanitizedHtml.replace(ILLEGAL_XML_CHARS_REGEX, "")
+        val bodyDoc = Jsoup.parseBodyFragment(cleanInput)
         bodyDoc.outputSettings()
             .syntax(Document.OutputSettings.Syntax.xml)
             .escapeMode(Entities.EscapeMode.xhtml)
@@ -207,12 +257,45 @@ class EpubBuilder {
 
         bodyDoc.select(
             "script, style, noscript, iframe, object, embed, form, input, button, " +
-                "canvas, video, audio, source, track, map, area, applet, base, meta, link"
+                "template, textarea, select, option, optgroup, fieldset, legend, label, " +
+                "canvas, video, audio, source, track, map, area, applet, base, meta, link, " +
+                "title, xmp, svg, math, foreignObject"
         ).remove()
 
-        // XHTML 1.1 does not support <mark>; convert to <strong> for strict reader compatibility.
+        // Strip HTML comments (comments containing '--' break strict XML/XHTML 1.1 parsers on ESP32)
+        val commentsToRemove = mutableListOf<org.jsoup.nodes.Comment>()
+        bodyDoc.traverse(object : org.jsoup.select.NodeVisitor {
+            override fun head(node: org.jsoup.nodes.Node, depth: Int) {
+                if (node is org.jsoup.nodes.Comment) commentsToRemove.add(node)
+            }
+            override fun tail(node: org.jsoup.nodes.Node, depth: Int) {}
+        })
+        commentsToRemove.forEach { it.remove() }
+
+        // XHTML 1.1 compatibility mappings
         for (markEl in bodyDoc.select("mark")) {
             markEl.tagName("strong")
+        }
+        for (figEl in bodyDoc.select("figure")) {
+            figEl.tagName("div")
+            figEl.addClass("figure")
+        }
+        for (capEl in bodyDoc.select("figcaption")) {
+            capEl.tagName("p")
+            capEl.addClass("caption")
+        }
+        for (sEl in bodyDoc.select("s")) {
+            sEl.tagName("del")
+        }
+        for (uEl in bodyDoc.select("u")) {
+            uEl.tagName("span")
+            uEl.addClass("underline")
+        }
+        for (secEl in bodyDoc.select("section, article, aside, header, footer")) {
+            secEl.tagName("div")
+        }
+        for (timeEl in bodyDoc.select("time")) {
+            timeEl.tagName("span")
         }
 
         val imageByUrl = HashMap<String, OptimizedImage>(existingImages.size * 2)
@@ -233,30 +316,93 @@ class EpubBuilder {
                 imgEl.attr("src", matched.relativePath)
                 imgEl.attr("width", matched.width.toString())
                 imgEl.attr("height", matched.height.toString())
-                if (altText.isNotBlank()) {
-                    imgEl.attr("alt", altText)
-                } else {
-                    imgEl.attr("alt", "")
-                }
+                imgEl.attr("alt", altText.ifBlank { "" })
             } else {
                 imgEl.remove()
             }
         }
 
-        val uriAttributes = setOf("href", "xlink:href", "formaction", "action", "data", "srcdoc")
-        for (el in bodyDoc.body().getAllElements()) {
+        val allowedTags = setOf(
+            "p", "br", "h1", "h2", "h3", "h4", "h5", "h6",
+            "blockquote", "pre", "code", "ul", "ol", "li", "dl", "dt", "dd",
+            "strong", "b", "em", "i", "del", "ins", "sub", "sup", "small",
+            "span", "div", "hr",
+            "a", "img",
+            "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
+            "abbr", "cite", "q"
+        )
+        val allowedGlobalAttrs = setOf("class", "id", "lang", "dir", "title")
+        val allowedTableCellAttrs = setOf("colspan", "rowspan", "scope")
+        val seenIds = HashSet<String>()
+
+        for (el in bodyDoc.body().getAllElements().toList()) {
             if (el == bodyDoc.body()) continue
             val tagLower = el.tagName().lowercase(Locale.ROOT)
+            if (tagLower !in allowedTags) {
+                el.unwrap()
+                continue
+            }
             if (tagLower == "img") continue
+
+            if (el.hasAttr("id")) {
+                val rawId = el.attr("id").trim()
+                if (rawId.isEmpty() || !VALID_XHTML_ID_REGEX.matches(rawId) || !seenIds.add(rawId)) {
+                    el.removeAttr("id")
+                } else if (rawId != el.attr("id")) {
+                    el.attr("id", rawId)
+                }
+            }
+
             val toRemove = mutableListOf<String>()
             for (attr in el.attributes()) {
                 val keyLower = attr.key.lowercase(Locale.ROOT)
-                if (keyLower == "style" || keyLower == "ping" || keyLower.startsWith("on")) {
-                    toRemove.add(attr.key)
-                } else if (keyLower in uriAttributes) {
-                    if (tagLower != "a" || keyLower != "href" || !EInkImageOptimizer.isSafeHtmlUri(attr.value, allowRelative = true)) {
-                        toRemove.add(attr.key)
+                when {
+                    tagLower == "a" && keyLower == "href" -> {
+                        if (!EInkImageOptimizer.isSafeHtmlUri(attr.value, allowRelative = true)) {
+                            toRemove.add(attr.key)
+                        } else {
+                            val sanitized = com.crosssend.app.util.UrlSanitizer.stripTrackingParams(
+                                EInkImageOptimizer.sanitizeHtmlUriValue(attr.value)
+                            )
+                            if (sanitized != attr.value) {
+                                attr.setValue(sanitized)
+                            }
+                        }
                     }
+                    (tagLower == "td" || tagLower == "th") && keyLower in allowedTableCellAttrs -> {
+                        val v = attr.value.trim().lowercase(Locale.ROOT)
+                        when (keyLower) {
+                            "colspan", "rowspan" -> {
+                                val parsed = v.toIntOrNull()
+                                if (parsed == null || parsed !in 1..50) {
+                                    toRemove.add(attr.key)
+                                } else if (parsed.toString() != attr.value) {
+                                    attr.setValue(parsed.toString())
+                                }
+                            }
+                            "scope" -> {
+                                if (v !in setOf("col", "row", "colgroup", "rowgroup")) {
+                                    toRemove.add(attr.key)
+                                } else if (v != attr.value) {
+                                    attr.setValue(v)
+                                }
+                            }
+                        }
+                    }
+                    keyLower in allowedGlobalAttrs -> {
+                        if (keyLower == "class") {
+                            val safeClasses = attr.value.split(' ')
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() && VALID_XHTML_ID_REGEX.matches(it) }
+                                .joinToString(" ")
+                            if (safeClasses.isEmpty()) {
+                                toRemove.add(attr.key)
+                            } else if (safeClasses != attr.value) {
+                                attr.setValue(safeClasses)
+                            }
+                        }
+                    }
+                    else -> toRemove.add(attr.key)
                 }
             }
             for (k in toRemove) {
@@ -264,7 +410,7 @@ class EpubBuilder {
             }
         }
 
-        return bodyDoc.body().html()
+        return bodyDoc
     }
 
     private fun chunkContentIntoChapters(
@@ -272,15 +418,18 @@ class EpubBuilder {
         subtitle: String? = null,
         author: String?,
         sourceUrl: String?,
-        bodyHtml: String,
+        bodyDoc: Document,
         wordCount: Int,
         readingTimeMinutes: Int,
         publishedDate: Date? = null,
         coverImage: OptimizedImage? = null,
         language: String = if (isDe) "de" else "en"
     ): List<ChapterData> {
-        val doc = Jsoup.parseBodyFragment(bodyHtml)
-        val elements = doc.body().children()
+        bodyDoc.outputSettings()
+            .syntax(Document.OutputSettings.Syntax.xml)
+            .escapeMode(Entities.EscapeMode.xhtml)
+            .charset(Charsets.UTF_8)
+        val elements = bodyDoc.body().children()
 
         val chapters = mutableListOf<ChapterData>()
         var currentChunk = StringBuilder()
@@ -289,118 +438,7 @@ class EpubBuilder {
         val maxChunkBytes = 65000 // Keep articles in a single spine item for sub-second indexing on CrossPoint
         val headingSplitThreshold = 45000 // Only split at headings for massive longreads / books
 
-        for (el in elements) {
-            val tagName = el.tagName().lowercase()
-            val isHeading = tagName in listOf("h1", "h2", "h3", "h4", "h5", "h6")
-
-            // Guard against runaway headings that accidentally swallowed paragraphs (e.g. > 120 chars)
-            if (isHeading && (el.text().length > 120 || el.text().split("\\s+".toRegex()).size > 15 || el.text().contains("\n"))) {
-                val sentences = el.text().split(Regex("(?<=[.!?])\\s+|\\n+")).map { it.trim() }.filter { it.isNotBlank() }
-                if (sentences.isNotEmpty()) {
-                    val headText = sentences.first()
-                    val safeHeadText = if (headText.length > 100) headText.take(75).substringBeforeLast(" ", headText.take(75)) else headText
-                    val hXml = "<$tagName>${escapeXml(safeHeadText)}</$tagName>"
-                    currentChunk.append(hXml).append("\n")
-                    currentChunkBytes += hXml.toByteArray().size
-
-                    val remainingSentences = sentences.drop(1)
-                    var pGroup = StringBuilder()
-                    var sCount = 0
-                    for (s in remainingSentences) {
-                        if (pGroup.isNotEmpty()) pGroup.append(" ")
-                        pGroup.append(s)
-                        sCount++
-                        if (sCount >= 3 || pGroup.length > 300) {
-                            val pXml = "<p>${escapeXml(pGroup.toString())}</p>"
-                            currentChunk.append(pXml).append("\n")
-                            currentChunkBytes += pXml.toByteArray().size
-                            pGroup = StringBuilder()
-                            sCount = 0
-                        }
-                    }
-                    if (pGroup.isNotEmpty()) {
-                        val pXml = "<p>${escapeXml(pGroup.toString())}</p>"
-                        currentChunk.append(pXml).append("\n")
-                        currentChunkBytes += pXml.toByteArray().size
-                    }
-                    continue
-                }
-            }
-
-            if (isHeading && currentChunkBytes > headingSplitThreshold && currentChunk.isNotEmpty()) {
-                val isFirst = chapters.isEmpty()
-                val wrapped = wrapInXhtmlDocument(
-                    title = title,
-                    subtitle = subtitle,
-                    author = author,
-                    sourceUrl = sourceUrl,
-                    wordCount = wordCount,
-                    readingTimeMinutes = readingTimeMinutes,
-                    isFirstChapter = isFirst,
-                    bodyContent = currentChunk.toString(),
-                    publishedDate = publishedDate,
-                    coverImage = coverImage,
-                    language = language
-                )
-                chapters.add(ChapterData(title = currentChapterTitle, html = wrapped))
-
-                val sectionPrefix = if (isDe) "Abschnitt" else "Section"
-                currentChapterTitle = sanitizeTitleForEpub(el.text().trim().ifBlank { "$sectionPrefix ${chapters.size + 1}" })
-                currentChunk = StringBuilder()
-                currentChunkBytes = 0
-            }
-
-            if (tagName == "p" && el.text().length > 1500) {
-                val sentences = el.text().split(Regex("(?<=[.!?])\\s+"))
-                var subPara = StringBuilder()
-                for (sentence in sentences) {
-                    if (subPara.length + sentence.length > 1200) {
-                        val pXml = toValidXml("<p>${escapeXml(subPara.toString())}</p>")
-                        currentChunk.append(pXml).append("\n")
-                        currentChunkBytes += pXml.toByteArray().size
-                        subPara = StringBuilder(sentence)
-                    } else {
-                        if (subPara.isNotEmpty()) subPara.append(" ")
-                        subPara.append(sentence)
-                    }
-                }
-                if (subPara.isNotEmpty()) {
-                    val pXml = toValidXml("<p>${escapeXml(subPara.toString())}</p>")
-                    currentChunk.append(pXml).append("\n")
-                    currentChunkBytes += pXml.toByteArray().size
-                }
-            } else {
-                val elXml = toValidXml(el.outerHtml())
-                val elBytes = elXml.toByteArray().size
-
-                if (currentChunkBytes + elBytes > maxChunkBytes && currentChunk.isNotEmpty()) {
-                    val isFirst = chapters.isEmpty()
-                    val wrapped = wrapInXhtmlDocument(
-                        title = title,
-                        subtitle = subtitle,
-                        author = author,
-                        sourceUrl = sourceUrl,
-                        wordCount = wordCount,
-                        readingTimeMinutes = readingTimeMinutes,
-                        isFirstChapter = isFirst,
-                        bodyContent = currentChunk.toString(),
-                        publishedDate = publishedDate,
-                        coverImage = coverImage,
-                        language = language
-                    )
-                    chapters.add(ChapterData(title = currentChapterTitle, html = wrapped))
-
-                    val sectionPrefix = if (isDe) "Abschnitt" else "Section"
-                    currentChapterTitle = "$sectionPrefix ${chapters.size + 1}"
-                    currentChunk = StringBuilder()
-                    currentChunkBytes = 0
-                }
-                currentChunk.append(elXml).append("\n")
-                currentChunkBytes += elBytes
-            }
-        }
-
-        if (currentChunk.isNotEmpty() || chapters.isEmpty()) {
+        fun flushCurrentChunk(nextTitle: String? = null) {
             val isFirst = chapters.isEmpty()
             val wrapped = wrapInXhtmlDocument(
                 title = title,
@@ -416,18 +454,85 @@ class EpubBuilder {
                 language = language
             )
             chapters.add(ChapterData(title = currentChapterTitle, html = wrapped))
+
+            val sectionPrefix = if (isDe) "Abschnitt" else "Section"
+            currentChapterTitle = nextTitle ?: "$sectionPrefix ${chapters.size + 1}"
+            currentChunk = StringBuilder()
+            currentChunkBytes = 0
+        }
+
+        fun appendBlockWithChunkCheck(xml: String) {
+            val blockBytes = xml.toByteArray(Charsets.UTF_8).size + 1
+            if (currentChunkBytes + blockBytes > maxChunkBytes && currentChunk.isNotEmpty()) {
+                flushCurrentChunk()
+            }
+            currentChunk.append(xml).append("\n")
+            currentChunkBytes += blockBytes
+        }
+
+        for (el in elements) {
+            val tagName = el.tagName().lowercase()
+            val isHeading = tagName in listOf("h1", "h2", "h3", "h4", "h5", "h6")
+
+            // Guard against runaway headings that accidentally swallowed paragraphs (e.g. > 120 chars)
+            if (isHeading && (el.text().length > 120 || el.text().split("\\s+".toRegex()).size > 15 || el.text().contains("\n"))) {
+                val sentences = el.text().split(Regex("(?<=[.!?])\\s+|\\n+")).map { it.trim() }.filter { it.isNotBlank() }
+                if (sentences.isNotEmpty()) {
+                    val headText = sentences.first()
+                    val safeHeadText = if (headText.length > 100) headText.take(75).substringBeforeLast(" ", headText.take(75)) else headText
+                    appendBlockWithChunkCheck("<$tagName>${escapeXml(safeHeadText)}</$tagName>")
+
+                    val remainingSentences = sentences.drop(1)
+                    var pGroup = StringBuilder()
+                    var sCount = 0
+                    for (s in remainingSentences) {
+                        if (pGroup.isNotEmpty()) pGroup.append(" ")
+                        pGroup.append(s)
+                        sCount++
+                        if (sCount >= 3 || pGroup.length > 300) {
+                            appendBlockWithChunkCheck("<p>${escapeXml(pGroup.toString())}</p>")
+                            pGroup = StringBuilder()
+                            sCount = 0
+                        }
+                    }
+                    if (pGroup.isNotEmpty()) {
+                        appendBlockWithChunkCheck("<p>${escapeXml(pGroup.toString())}</p>")
+                    }
+                    continue
+                }
+            }
+
+            if (isHeading && currentChunkBytes > headingSplitThreshold && currentChunk.isNotEmpty()) {
+                val sectionPrefix = if (isDe) "Abschnitt" else "Section"
+                val nextTitle = sanitizeTitleForEpub(el.text().trim().ifBlank { "$sectionPrefix ${chapters.size + 2}" })
+                flushCurrentChunk(nextTitle)
+            }
+
+            if (tagName == "p" && el.selectFirst("img") == null && el.text().length > 1500) {
+                val sentences = el.text().split(Regex("(?<=[.!?])\\s+"))
+                var subPara = StringBuilder()
+                for (sentence in sentences) {
+                    if (subPara.isNotEmpty() && subPara.length + sentence.length > 1200) {
+                        appendBlockWithChunkCheck("<p>${escapeXml(subPara.toString())}</p>")
+                        subPara = StringBuilder(sentence)
+                    } else {
+                        if (subPara.isNotEmpty()) subPara.append(" ")
+                        subPara.append(sentence)
+                    }
+                }
+                if (subPara.isNotEmpty()) {
+                    appendBlockWithChunkCheck("<p>${escapeXml(subPara.toString())}</p>")
+                }
+            } else {
+                appendBlockWithChunkCheck(el.outerHtml())
+            }
+        }
+
+        if (currentChunk.isNotEmpty() || chapters.isEmpty()) {
+            flushCurrentChunk()
         }
 
         return chapters
-    }
-
-    private fun toValidXml(htmlSnippet: String): String {
-        val snippetDoc = Jsoup.parseBodyFragment(htmlSnippet)
-        snippetDoc.outputSettings()
-            .syntax(Document.OutputSettings.Syntax.xml)
-            .escapeMode(Entities.EscapeMode.xhtml)
-            .charset(Charsets.UTF_8)
-        return snippetDoc.body().html()
     }
 
     private fun extractDomain(url: String?): String? {
@@ -486,7 +591,7 @@ class EpubBuilder {
                 "<p class=\"subtitle\"><em>${escapeXml(cleanSubtitle)}</em></p>"
             } else ""
             val leadImageHtml = if (coverImage != null && !bodyContent.contains(coverImage.relativePath)) {
-                "<div class=\"lead-image-wrap\"><img src=\"${coverImage.relativePath}\" width=\"${coverImage.width}\" height=\"${coverImage.height}\" class=\"lead-image\" alt=\"\" /></div>"
+                "<div class=\"lead-image-wrap\"><img src=\"${escapeXml(coverImage.relativePath)}\" width=\"${coverImage.width}\" height=\"${coverImage.height}\" class=\"lead-image\" alt=\"\" /></div>"
             } else ""
             """
             <h1 class="article-title">${escapeXml(cleanTitle)}</h1>
@@ -630,17 +735,20 @@ blockquote {
     font-style: italic;
     line-height: 1.35;
 }
-figure {
+.figure, figure {
     margin: 0.8em 0;
     padding: 0;
     text-align: center;
 }
-figcaption {
+.caption, figcaption {
     font-size: 0.85em;
     color: #000000;
     font-style: italic;
     margin-top: 0.3em;
     text-align: center;
+}
+.underline {
+    text-decoration: underline;
 }
 img {
     max-width: 100%;
@@ -724,7 +832,7 @@ $navPoints
         } else ""
 
         if (coverImage != null) {
-            manifestItems.append("""        <item id="cover-image" href="${coverImage.relativePath}" media-type="${coverImage.mediaType}"/>""").append("\n")
+            manifestItems.append("""        <item id="cover-image" href="${escapeXml(coverImage.relativePath)}" media-type="${escapeXml(coverImage.mediaType)}"/>""").append("\n")
         }
 
         for (i in 1..chapterCount) {
@@ -734,7 +842,7 @@ $navPoints
 
         for ((index, img) in images.withIndex()) {
             if (img.isCover) continue // Already added as cover-image
-            manifestItems.append("""        <item id="img_$index" href="${img.relativePath}" media-type="${img.mediaType}"/>""").append("\n")
+            manifestItems.append("""        <item id="img_$index" href="${escapeXml(img.relativePath)}" media-type="${escapeXml(img.mediaType)}"/>""").append("\n")
         }
 
         val langCode = language
@@ -757,7 +865,8 @@ $spineItems    </spine>
     }
 
     private fun escapeXml(str: String): String {
-        return str.replace("&", "&amp;")
+        return str.replace(ILLEGAL_XML_CHARS_REGEX, "")
+            .replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
             .replace("\"", "&quot;")

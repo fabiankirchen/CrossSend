@@ -4,9 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.os.Build
 import androidx.core.content.edit
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
@@ -15,6 +18,7 @@ import com.crosssend.app.util.UrlSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -47,6 +51,35 @@ class EInkImageOptimizer(
 
     private val tag = "EInkImageOptimizer"
 
+    class BoundedInputStream(
+        delegate: java.io.InputStream,
+        private val maxBytes: Long
+    ) : java.io.FilterInputStream(delegate) {
+        private var bytesRead = 0L
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b != -1) {
+                bytesRead++
+                if (bytesRead > maxBytes) {
+                    throw java.io.IOException("Stream exceeds maximum allowed size ($maxBytes bytes)")
+                }
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                bytesRead += n
+                if (bytesRead > maxBytes) {
+                    throw java.io.IOException("Stream exceeds maximum allowed size ($maxBytes bytes)")
+                }
+            }
+            return n
+        }
+    }
+
     companion object {
         fun isSafeInetAddress(addr: InetAddress): Boolean {
             if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress ||
@@ -57,25 +90,64 @@ class EInkImageOptimizer(
             if (bytes.size == 4) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
-                // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16
+                val b2 = bytes[2].toInt() and 0xFF
+                // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+                // 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4
                 if (b0 == 0 || b0 == 10 || b0 == 127 ||
                     (b0 == 100 && b1 in 64..127) ||
                     (b0 == 169 && b1 == 254) ||
                     (b0 == 172 && b1 in 16..31) ||
-                    (b0 == 192 && b1 == 168)) {
+                    (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) ||
+                    (b0 == 192 && b1 == 168) ||
+                    (b0 == 198 && (b1 == 18 || b1 == 19)) ||
+                    (b0 == 198 && b1 == 51 && b2 == 100) ||
+                    (b0 == 203 && b1 == 0 && b2 == 113) ||
+                    b0 >= 240
+                ) {
                     return false
                 }
             } else if (bytes.size == 16) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
-                // Unique Local IPv6 (fc00::/7) or Link-Local (fe80::/10)
-                if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) {
+                // Unique Local IPv6 (fc00::/7), Link-Local (fe80::/10), or deprecated Site-Local (fec0::/10)
+                if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80) || (b0 == 0xFE && (b1 and 0xC0) == 0xC0)) {
                     return false
                 }
-                // IPv4-mapped IPv6 ::ffff:x.x.x.x
+                // NAT64 well-known prefix 64:ff9b::/96 and local-use prefix 64:ff9b:1::/48 (RFC 8215)
+                if (bytes[0] == 0x00.toByte() && bytes[1] == 0x64.toByte() &&
+                    bytes[2] == 0xFF.toByte() && bytes[3] == 0x9B.toByte() &&
+                    ((4..11).all { bytes[it] == 0.toByte() } ||
+                        (bytes[4] == 0x00.toByte() && bytes[5] == 0x01.toByte()))
+                ) {
+                    return false
+                }
+                // 6to4 prefix 2002::/16 (embeds IPv4 in bytes 2..5)
+                if (b0 == 0x20 && b1 == 0x02) {
+                    val v4 = InetAddress.getByAddress(bytes.copyOfRange(2, 6))
+                    if (!isSafeInetAddress(v4)) return false
+                }
+                // Teredo prefix 2001::/32
+                if (b0 == 0x20 && b1 == 0x01 && bytes[2] == 0.toByte() && bytes[3] == 0.toByte()) {
+                    return false
+                }
+                // IPv4-mapped IPv6 ::ffff:x.x.x.x (and IPv4-translated ::ffff:0:x.x.x.x)
                 val isV4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
                     bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
                 if (isV4Mapped) {
+                    val v4 = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+                    if (!isSafeInetAddress(v4)) return false
+                }
+                val isV4Translated = (0..7).all { bytes[it] == 0.toByte() } &&
+                    bytes[8] == 0xFF.toByte() && bytes[9] == 0xFF.toByte() &&
+                    bytes[10] == 0.toByte() && bytes[11] == 0.toByte()
+                if (isV4Translated) {
+                    val v4 = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+                    if (!isSafeInetAddress(v4)) return false
+                }
+                // IPv4-compatible IPv6 ::x.x.x.x
+                val isV4Compatible = (0..11).all { bytes[it] == 0.toByte() } &&
+                    !(bytes[12] == 0.toByte() && bytes[13] == 0.toByte() && bytes[14] == 0.toByte() && (bytes[15].toInt() and 0xFF) <= 1)
+                if (isV4Compatible) {
                     val v4 = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
                     if (!isSafeInetAddress(v4)) return false
                 }
@@ -89,7 +161,9 @@ class EInkImageOptimizer(
                     val addresses = baseDns.lookup(hostname)
                     val safe = addresses.filter { isSafeInetAddress(it) }
                     if (safe.isEmpty() || safe.size != addresses.size) {
-                        throw UnknownHostException("Blocked SSRF resolution to internal/private IP for host: $hostname")
+                        throw UnknownHostException(
+                            "Blocked SSRF resolution to internal/private IP for host: ${com.crosssend.app.util.SafeLogger.redactHost(hostname)}"
+                        )
                     }
                     return safe
                 }
@@ -148,19 +222,30 @@ class EInkImageOptimizer(
             X3("X3", "Xteink X3", 528, 792, 3.7),
             EEGOREAD_A4("EEGOREAD_A4", "EEGOREAD A4 / A4 Lite", 552, 768, 3.98),
             RETERMINAL("RETERMINAL", "Seeed reTerminal Sticky / Metalio E-Ink 4", 480, 800, 3.97),
+            METALIO_4_PLUS("METALIO_4_PLUS", "Metalio E-Ink 4 Plus", 684, 1216, 4.9),
+            ONEPAGE("ONEPAGE", "OnePage Reader", 480, 800, 4.0),
+            PAPERMONO("PAPERMONO", "M5Stack PaperMono", 480, 800, 4.26),
             M5PAPER("M5PAPER", "M5Stack M5Paper / M5PaperS3", 540, 960, 4.7),
             MURPHY_M4("MURPHY_M4", "Murphy M4", 480, 800, 4.0);
 
             companion object {
+                private val TOKEN_X3_REGEX = Regex("(?<![A-Z0-9])X3(?![A-Z0-9])")
+                private val TOKEN_A4_REGEX = Regex("(?<![A-Z0-9])A4(?![A-Z0-9])")
+                private val TOKEN_M5_REGEX = Regex("(?<![A-Z0-9])M5(?![A-Z0-9])")
+                private val TOKEN_M4_REGEX = Regex("(?<![A-Z0-9])M4(?![A-Z0-9])")
+
                 fun fromModelString(model: String?): CrossPointHardwareProfile {
                     if (model.isNullOrBlank()) return X4
-                    val upper = model.uppercase()
+                    val upper = model.uppercase(Locale.ROOT)
                     return when {
-                        upper.contains("X3") -> X3
-                        upper.contains("A4") || upper.contains("EEGOREAD") || upper.contains("EEGO") -> EEGOREAD_A4
-                        upper.contains("M5") || upper.contains("PAPER") -> M5PAPER
+                        TOKEN_X3_REGEX.containsMatchIn(upper) -> X3
+                        TOKEN_A4_REGEX.containsMatchIn(upper) || upper.contains("EEGOREAD") || upper.contains("EEGO") -> EEGOREAD_A4
+                        upper.contains("PAPERMONO") -> PAPERMONO
+                        upper.contains("M5PAPER") || upper.contains("M5STACK") || TOKEN_M5_REGEX.containsMatchIn(upper) -> M5PAPER
                         upper.contains("PICCO") || upper.contains("PICO") || upper.contains("BOOX") -> PICCO
-                        upper.contains("MURPHY") || upper.contains("M4") -> MURPHY_M4
+                        upper.contains("MURPHY") || TOKEN_M4_REGEX.containsMatchIn(upper) -> MURPHY_M4
+                        upper.contains("ONEPAGE") -> ONEPAGE
+                        upper.contains("METALIO") && upper.contains("PLUS") -> METALIO_4_PLUS
                         upper.contains("RETERMINAL") || upper.contains("METALIO") || upper.contains("STICKY") -> RETERMINAL
                         else -> X4
                     }
@@ -198,56 +283,59 @@ class EInkImageOptimizer(
             }
 
             val model = prefs?.getString("device_model", "X4") ?: "X4"
-            val upper = model.uppercase()
-            return when {
-                upper.contains("X3") -> 528 to 792
-                upper.contains("A4") || upper.contains("EEGOREAD") || upper.contains("EEGO") -> 552 to 768
-                upper.contains("M5") || upper.contains("PAPER") -> 540 to 960
-                else -> 480 to 800 // X4, PICCO, PICO, BOOX, MURPHY, RETERMINAL, METALIO, default
-            }
+            val profile = CrossPointHardwareProfile.fromModelString(model)
+            return profile.screenWidth to profile.screenHeight
         }
 
-        fun applyAtkinsonDithering(source: Bitmap): Bitmap {
+        fun applyAtkinsonDithering(source: Bitmap, inPlace: Boolean = false): Bitmap {
             val width = source.width
             val height = source.height
             val pixels = IntArray(width * height)
             source.getPixels(pixels, 0, width, 0, 0, width, height)
 
-            val lum = FloatArray(width * height)
-            for (i in pixels.indices) {
-                val c = pixels[i]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                lum[i] = 0.299f * r + 0.587f * g + 0.114f * b
-            }
-
-            val outPixels = IntArray(width * height)
+            // 3-row rolling error buffer cuts peak heap allocation by ~70% vs full-frame FloatArray
+            val errRows = FloatArray(3 * width)
+            var r0 = 0
+            var r1 = width
+            var r2 = 2 * width
 
             for (y in 0 until height) {
+                val rowBase = y * width
                 for (x in 0 until width) {
-                    val idx = y * width + x
-                    val oldVal = lum[idx].coerceIn(0f, 255f)
+                    val idx = rowBase + x
+                    val c = pixels[idx]
+                    val lum = 0.299f * ((c shr 16) and 0xFF) +
+                        0.587f * ((c shr 8) and 0xFF) +
+                        0.114f * (c and 0xFF)
+                    val oldVal = (lum + errRows[r0 + x]).coerceIn(0f, 255f)
                     val newVal = if (oldVal > 127.5f) 255f else 0f
-                    outPixels[idx] = if (newVal > 127.5f) -0x1 else -0x1000000
+                    pixels[idx] = if (newVal > 127.5f) -0x1 else -0x1000000
 
                     val error = (oldVal - newVal) / 8.0f
-
-                    if (x + 1 < width) lum[y * width + (x + 1)] += error
-                    if (x + 2 < width) lum[y * width + (x + 2)] += error
+                    if (x + 1 < width) errRows[r0 + x + 1] += error
+                    if (x + 2 < width) errRows[r0 + x + 2] += error
                     if (y + 1 < height) {
-                        if (x - 1 >= 0) lum[(y + 1) * width + (x - 1)] += error
-                        lum[(y + 1) * width + x] += error
-                        if (x + 1 < width) lum[(y + 1) * width + (x + 1)] += error
+                        if (x - 1 >= 0) errRows[r1 + x - 1] += error
+                        errRows[r1 + x] += error
+                        if (x + 1 < width) errRows[r1 + x + 1] += error
                     }
                     if (y + 2 < height) {
-                        lum[(y + 2) * width + x] += error
+                        errRows[r2 + x] += error
                     }
                 }
+                errRows.fill(0f, r0, r0 + width)
+                val nextR0 = r1
+                r1 = r2
+                r2 = r0
+                r0 = nextR0
             }
 
-            val result = createBitmap(width, height)
-            result.setPixels(outPixels, 0, width, 0, 0, width, height)
+            val result = if (inPlace && source.isMutable) {
+                source
+            } else {
+                createBitmap(width, height, Bitmap.Config.RGB_565)
+            }
+            result.setPixels(pixels, 0, width, 0, 0, width, height)
             return result
         }
 
@@ -293,11 +381,12 @@ class EInkImageOptimizer(
             buffer.put(0x00.toByte()) // Reserved
 
             val pixels = IntArray(width)
+            val rowBytes = ByteArray(rowStride)
 
             // Bottom-up: y from height - 1 down to 0
             for (y in height - 1 downTo 0) {
                 bitmap.getPixels(pixels, 0, width, 0, y, width, 1)
-                val rowBytes = ByteArray(rowStride)
+                rowBytes.fill(0)
                 for (x in 0 until width) {
                     val color = pixels[x]
                     val r = (color shr 16) and 0xFF
@@ -316,88 +405,72 @@ class EInkImageOptimizer(
             return buffer.array()
         }
 
-        fun bitmapTo24BitBmp(bitmap: Bitmap): ByteArray {
-            val width = bitmap.width
-            val height = bitmap.height
-            val rowPadding = (4 - (width * 3) % 4) % 4
-            val rowStride = width * 3 + rowPadding
-            val imageSize = rowStride * height
-            val fileSize = 54 + imageSize
+        private val STRICT_IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
 
-            val buffer = ByteBuffer.allocate(fileSize).order(ByteOrder.LITTLE_ENDIAN)
-
-            // BITMAPFILEHEADER (14 bytes)
-            buffer.put('B'.code.toByte())
-            buffer.put('M'.code.toByte())
-            buffer.putInt(fileSize)
-            buffer.putShort(0)
-            buffer.putShort(0)
-            buffer.putInt(54)
-
-            // BITMAPINFOHEADER (40 bytes)
-            buffer.putInt(40)
-            buffer.putInt(width)
-            buffer.putInt(height)
-            buffer.putShort(1)
-            buffer.putShort(24)
-            buffer.putInt(0)
-            buffer.putInt(imageSize)
-            buffer.putInt(2835)
-            buffer.putInt(2835)
-            buffer.putInt(0)
-            buffer.putInt(0)
-
-            val pixels = IntArray(width)
-            val paddingBytes = ByteArray(rowPadding)
-
-            for (y in height - 1 downTo 0) {
-                bitmap.getPixels(pixels, 0, width, 0, y, width, 1)
-                for (x in 0 until width) {
-                    val color = pixels[x]
-                    val r = (color shr 16 and 0xFF).toByte()
-                    val g = (color shr 8 and 0xFF).toByte()
-                    val b = (color and 0xFF).toByte()
-                    buffer.put(b)
-                    buffer.put(g)
-                    buffer.put(r)
+        private fun parseNumericIpLiteralOrNull(host: String): InetAddress? {
+            if (host.matches(STRICT_IPV4_REGEX)) {
+                val parts = host.split('.')
+                val octets = ByteArray(4)
+                for (i in 0 until 4) {
+                    val v = parts[i].toIntOrNull() ?: return null
+                    if (v !in 0..255) return null
+                    octets[i] = v.toByte()
                 }
-                if (rowPadding > 0) {
-                    buffer.put(paddingBytes)
+                return InetAddress.getByAddress(octets)
+            }
+            if (':' in host) {
+                return try {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        android.net.InetAddresses.parseNumericAddress(host)
+                    } else {
+                        InetAddress.getByName(host)
+                    }
+                } catch (_: Exception) {
+                    null
                 }
             }
-
-            return buffer.array()
+            return null
         }
 
         fun isSafeExternalImageUrl(url: String): Boolean {
             return try {
-                val uri = java.net.URI(url)
-                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+                val trimmed = url.trim()
+                if (trimmed.isEmpty() || trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+                    return false
+                }
+                val schemeEnd = trimmed.indexOf("://")
+                if (schemeEnd <= 0) return false
+                val rawAuthority = trimmed.substring(schemeEnd + 3)
+                    .substringBefore('/')
+                    .substringBefore('?')
+                    .substringBefore('#')
+                    .substringAfterLast('@')
+                val rawHostLiteral = rawAuthority.let { auth ->
+                    if (auth.startsWith("[")) auth.substringAfter("[").substringBefore("]")
+                    else auth.substringBefore(':')
+                }.lowercase(Locale.ROOT).trim().trimEnd('.')
+                if (rawHostLiteral.isBlank()) return false
+                if (rawHostLiteral.startsWith("0x") ||
+                    (rawHostLiteral.all { it.isDigit() } && rawHostLiteral.isNotEmpty()) ||
+                    rawHostLiteral.split('.').any { it.length > 1 && it.startsWith("0") && it.all { c -> c.isDigit() } }
+                ) {
+                    return false
+                }
+
+                val httpUrl = trimmed.toHttpUrlOrNull() ?: return false
+                val scheme = httpUrl.scheme.lowercase(Locale.ROOT)
                 if (scheme != "http" && scheme != "https") return false
-                val rawHost = uri.host?.lowercase(Locale.ROOT)?.trim() ?: return false
-                if (rawHost.isBlank()) return false
-                val host = rawHost.removeSurrounding("[", "]")
-                if (host.isBlank() || host == "localhost") return false
-                if (host.all { it.isDigit() || it == '.' } && !host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) return false
+                val host = httpUrl.host.lowercase(Locale.ROOT).removeSurrounding("[", "]").trim().trimEnd('.')
+                if (host.isBlank() || host == "localhost" || host.endsWith(".localhost")) return false
+                if (host.all { it.isDigit() || it == '.' } && !host.matches(STRICT_IPV4_REGEX)) return false
                 if (host.startsWith("0x", ignoreCase = true) || host.split('.').any { it.length > 1 && it.startsWith("0") && it.all { c -> c.isDigit() } }) return false
                 if (host == "local" || host.endsWith(".local")) return false
                 if (host == "internal" || host.endsWith(".internal")) return false
                 if (host == "lan" || host.endsWith(".lan")) return false
-                if (host == "0.0.0.0" || host == "::" || host == "::1" || host == "0:0:0:0:0:0:0:1") return false
-                if (host.startsWith("fe80:")) return false
-                if (host.contains(':') && (host.startsWith("fc") || host.startsWith("fd"))) return false
-                if (host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") ||
-                    host.startsWith("::ffff:192.168.") || host.startsWith("::ffff:169.254.")) return false
-                if (host.startsWith("::ffff:172.")) {
-                    val secondOctet = host.substringAfter("::ffff:172.").substringBefore('.').toIntOrNull()
-                    if (secondOctet != null && secondOctet in 16..31) return false
+                parseNumericIpLiteralOrNull(host)?.let { numericAddr ->
+                    return isSafeInetAddress(numericAddr)
                 }
-                if (host.startsWith("127.") || host.startsWith("10.") ||
-                    host.startsWith("192.168.") || host.startsWith("169.254.")) return false
-                if (host.startsWith("172.")) {
-                    val secondOctet = host.substringAfter("172.").substringBefore('.').toIntOrNull()
-                    if (secondOctet != null && secondOctet in 16..31) return false
-                }
+                if (':' in host) return false
                 true
             } catch (_: Exception) {
                 false
@@ -411,7 +484,37 @@ class EInkImageOptimizer(
             return trimmed.startsWith("https://", ignoreCase = true) && isSafeExternalImageUrl(trimmed)
         }
 
+        const val DEFAULT_BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        const val DEFAULT_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
+        const val MAX_DECODE_DIMENSION = 12_000
+        const val MAX_DECODE_PIXELS = 40_000_000L
+
+        fun isAllowedImageDimensions(width: Int, height: Int): Boolean {
+            if (width <= 0 || height <= 0) return false
+            if (width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION) return false
+            return width.toLong() * height.toLong() <= MAX_DECODE_PIXELS
+        }
+
+        fun computeBoundedSampleSize(rawWidth: Int, rawHeight: Int, maxTargetW: Int, maxTargetH: Int): Int {
+            var sampleSize = 1
+            while ((rawWidth / (sampleSize * 2) >= maxTargetW && rawHeight / (sampleSize * 2) >= maxTargetH) ||
+                (rawWidth / sampleSize > maxTargetW * 4 || rawHeight / sampleSize > maxTargetH * 4)
+            ) {
+                sampleSize *= 2
+            }
+            return sampleSize
+        }
+
+        const val UNSAFE_HTML_ELEMENTS_SELECTOR =
+            "img, script, style, noscript, iframe, object, embed, form, input, button, " +
+                "svg, math, foreignObject, template, title, xmp, applet, plaintext, noembed, noframes, " +
+                "textarea, select, canvas, video, audio, meta, link, base"
+
         private val CONTROL_AND_WHITESPACE_REGEX = Regex("[\\u0000-\\u0020]+")
+
+        fun sanitizeHtmlUriValue(rawValue: String): String =
+            rawValue.replace(CONTROL_AND_WHITESPACE_REGEX, "").trim()
 
         /**
          * Strict allowlist for sanitized HTML attribute URIs (`href`, `src`, etc.).
@@ -428,7 +531,7 @@ class EInkImageOptimizer(
             }
             if (allowRelative) {
                 if (cleaned.startsWith("#")) return true
-                if (cleaned.startsWith("/") && !cleaned.startsWith("//")) return true
+                if (cleaned.startsWith("/") && !cleaned.startsWith("//") && !cleaned.startsWith("/\\")) return true
             }
             return false
         }
@@ -436,12 +539,12 @@ class EInkImageOptimizer(
         val httpsOnlyInterceptor = okhttp3.Interceptor { chain ->
             val req = chain.request()
             if (!req.isHttps) {
-                throw java.io.IOException("Cleartext HTTP is blocked for external internet requests: ${req.url}")
+                throw java.io.IOException("Cleartext HTTP is blocked for external internet requests")
             }
             val response = chain.proceed(req)
             if (!response.request.isHttps) {
                 response.close()
-                throw java.io.IOException("Blocked cleartext HTTP redirect target: ${response.request.url}")
+                throw java.io.IOException("Blocked cleartext HTTP redirect target")
             }
             if (response.isRedirect) {
                 val location = response.header("Location")
@@ -449,7 +552,7 @@ class EInkImageOptimizer(
                     val resolved = response.request.url.resolve(location)
                     if (resolved == null || !resolved.isHttps) {
                         response.close()
-                        throw java.io.IOException("Blocked cleartext HTTP redirect Location: $location")
+                        throw java.io.IOException("Blocked cleartext HTTP redirect Location")
                     }
                 }
             }
@@ -459,13 +562,13 @@ class EInkImageOptimizer(
         val ssrfSafeInterceptor = okhttp3.Interceptor { chain ->
             val reqUrl = chain.request().url.toString()
             if (!isSafeExternalImageUrl(reqUrl)) {
-                throw java.io.IOException("Blocked unsafe external URL: $reqUrl")
+                throw java.io.IOException("Blocked unsafe external URL")
             }
             val response = chain.proceed(chain.request())
             val finalUrl = response.request.url.toString()
             if (!isSafeExternalImageUrl(finalUrl)) {
                 response.close()
-                throw java.io.IOException("Blocked unsafe redirect target URL: $finalUrl")
+                throw java.io.IOException("Blocked unsafe redirect target URL")
             }
             if (response.isRedirect) {
                 val location = response.header("Location")
@@ -473,7 +576,7 @@ class EInkImageOptimizer(
                     val resolved = response.request.url.resolve(location)?.toString()
                     if (resolved == null || !isSafeExternalImageUrl(resolved)) {
                         response.close()
-                        throw java.io.IOException("Blocked unsafe redirect Location: $location")
+                        throw java.io.IOException("Blocked unsafe redirect Location")
                     }
                 }
             }
@@ -483,8 +586,7 @@ class EInkImageOptimizer(
         private data class FallbackClientKey(
             val connectTimeoutSeconds: Long,
             val readTimeoutSeconds: Long,
-            val followRedirects: Boolean,
-            val extraNetworkInterceptor: okhttp3.Interceptor?
+            val followRedirects: Boolean
         )
 
         val fallbackInternetClient: OkHttpClient by lazy {
@@ -533,23 +635,22 @@ class EInkImageOptimizer(
             val key = FallbackClientKey(
                 connectTimeoutSeconds = connectTimeoutSeconds,
                 readTimeoutSeconds = readTimeoutSeconds,
-                followRedirects = followRedirects,
-                extraNetworkInterceptor = extraNetworkInterceptor
+                followRedirects = followRedirects
             )
-            synchronized(fallbackClientLock) {
-                return cachedFallbackClients.getOrPut(key) {
+            val base = synchronized(fallbackClientLock) {
+                cachedFallbackClients.getOrPut(key) {
                     fallbackInternetClient.newBuilder()
                         .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
                         .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
                         .followRedirects(followRedirects)
                         .followSslRedirects(followRedirects)
-                        .apply {
-                            if (extraNetworkInterceptor != null) {
-                                addNetworkInterceptor(extraNetworkInterceptor)
-                            }
-                        }
                         .build()
                 }
+            }
+            return if (extraNetworkInterceptor != null) {
+                base.newBuilder().addNetworkInterceptor(extraNetworkInterceptor).build()
+            } else {
+                base
             }
         }
     }
@@ -592,66 +693,100 @@ class EInkImageOptimizer(
         var originalBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
         var grayscaleBitmap: Bitmap? = null
+        var tempDownloadFile: File? = null
         try {
-            val request = Request.Builder().url(fetchUrl).build()
+            val request = Request.Builder()
+                .url(fetchUrl)
+                .header("User-Agent", DEFAULT_BROWSER_USER_AGENT)
+                .header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+                .build()
             val client = getSafeInternetClient(connectTimeoutSeconds = 10, readTimeoutSeconds = 15)
-            val imageBytes = client.newCall(request).execute().use { response ->
+            val dlFile = File.createTempFile("img_dl_", ".tmp", cacheDir)
+            tempDownloadFile = dlFile
+            val copiedBytes = client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     SafeLogger.w(tag, "Failed to download image (${SafeLogger.redactUrl(fetchUrl)}), HTTP ${response.code}")
                     return@withContext null
                 }
 
                 val responseBody = response.body ?: return@withContext null
-                try {
-                    readBoundedBytes(responseBody, 15L * 1024 * 1024)
-                } catch (e: Exception) {
-                    SafeLogger.w(tag, "Image exceeds byte limit (${SafeLogger.redactUrl(fetchUrl)})", e)
-                    return@withContext null
+                FileOutputStream(dlFile).use { out ->
+                    responseBody.byteStream().use { input ->
+                        DocumentProcessor.copyBounded(input, out, 15L * 1024 * 1024)
+                    }
                 }
+            }
+            if (copiedBytes <= 0L) {
+                SafeLogger.w(tag, "Image exceeds byte limit or is empty (${SafeLogger.redactUrl(fetchUrl)})")
+                return@withContext null
             }
 
             // 1. Decode bounds
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options)
+            BitmapFactory.decodeFile(dlFile.absolutePath, options)
 
             val rawWidth = options.outWidth
             val rawHeight = options.outHeight
-            if (rawWidth <= 0 || rawHeight <= 0) return@withContext null
-
+            val hasBitmapFactoryBounds = rawWidth > 0 && rawHeight > 0
+            if (hasBitmapFactoryBounds && !isAllowedImageDimensions(rawWidth, rawHeight)) {
+                SafeLogger.w(tag, "Rejected oversized image (${rawWidth}x${rawHeight}) from ${SafeLogger.redactUrl(fetchUrl)}")
+                return@withContext null
+            }
+            if (!hasBitmapFactoryBounds && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                return@withContext null
+            }
             val maxDim = (maxDimOverride ?: if (isCover) maxCoverDimension else maxInlineDimension).coerceIn(240, 1400)
             val jpegQuality = (jpegQualityOverride ?: 60).coerceIn(35, 92)
 
-            // 2. Downsample
-            var sampleSize = 1
-            while (rawWidth / sampleSize > maxDim * 2 || rawHeight / sampleSize > maxDim * 2) {
-                sampleSize *= 2
+            if (hasBitmapFactoryBounds) {
+                val sampleSize = computeBoundedSampleSize(rawWidth, rawHeight, maxDim, maxDim)
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                originalBitmap = BitmapFactory.decodeFile(dlFile.absolutePath, decodeOptions)
             }
-
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
+            if (originalBitmap == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                originalBitmap = try {
+                    val source = ImageDecoder.createSource(dlFile)
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val srcW = info.size.width
+                        val srcH = info.size.height
+                        if (!isAllowedImageDimensions(srcW, srcH)) {
+                            throw java.io.IOException("Rejected oversized decoded image (${srcW}x${srcH})")
+                        }
+                        val s = minOf(maxDim.toFloat() / srcW, maxDim.toFloat() / srcH, 1.0f)
+                        decoder.setTargetSize(
+                            (srcW * s).roundToInt().coerceAtLeast(1),
+                            (srcH * s).roundToInt().coerceAtLeast(1)
+                        )
+                    }
+                } catch (_: Exception) {
+                    null
+                }
             }
-            originalBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOptions)
-                ?: return@withContext null
+            val decodedBitmap = originalBitmap ?: return@withContext null
 
             // 3. Scale precisely
             val scale = minOf(
-                maxDim.toFloat() / originalBitmap.width,
-                maxDim.toFloat() / originalBitmap.height,
+                maxDim.toFloat() / decodedBitmap.width,
+                maxDim.toFloat() / decodedBitmap.height,
                 1.0f
             )
-            val targetWidth = (originalBitmap.width * scale).roundToInt().coerceAtLeast(1)
-            val targetHeight = (originalBitmap.height * scale).roundToInt().coerceAtLeast(1)
+            val targetWidth = (decodedBitmap.width * scale).roundToInt().coerceAtLeast(1)
+            val targetHeight = (decodedBitmap.height * scale).roundToInt().coerceAtLeast(1)
 
             scaledBitmap = if (scale < 1.0f) {
-                originalBitmap.scale(targetWidth, targetHeight)
+                decodedBitmap.scale(targetWidth, targetHeight)
             } else {
-                originalBitmap
+                decodedBitmap
             }
 
             // 4. Convert to Grayscale with E-Ink Contrast-Boost (Deeper blacks, crisp whites)
             grayscaleBitmap = createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565)
             val canvas = Canvas(grayscaleBitmap)
+            canvas.drawColor(Color.WHITE)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
             // Saturation 0 + Contrast Boost
@@ -682,8 +817,22 @@ class EInkImageOptimizer(
             var colorCoverFile: File? = null
             if (isCover) {
                 val colorFile = File(imagesDir, "color_cover_${uniqueId}.jpg")
-                FileOutputStream(colorFile).use { out ->
-                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                if (scaledBitmap.hasAlpha()) {
+                    val flattened = createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                    try {
+                        val c = Canvas(flattened)
+                        c.drawColor(Color.WHITE)
+                        c.drawBitmap(scaledBitmap, 0f, 0f, null)
+                        FileOutputStream(colorFile).use { out ->
+                            flattened.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                        }
+                    } finally {
+                        if (!flattened.isRecycled) flattened.recycle()
+                    }
+                } else {
+                    FileOutputStream(colorFile).use { out ->
+                        scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                    }
                 }
                 colorCoverFile = colorFile
             }
@@ -698,12 +847,14 @@ class EInkImageOptimizer(
                 colorCoverFile = colorCoverFile
             )
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             SafeLogger.e(tag, "Error optimizing image ${SafeLogger.redactUrl(imageUrl)}", e)
             null
         } finally {
             if (grayscaleBitmap != null && !grayscaleBitmap.isRecycled) grayscaleBitmap.recycle()
             if (scaledBitmap != null && scaledBitmap !== originalBitmap && !scaledBitmap.isRecycled) scaledBitmap.recycle()
             if (originalBitmap != null && !originalBitmap.isRecycled) originalBitmap.recycle()
+            try { tempDownloadFile?.delete() } catch (_: Exception) {}
         }
     }
 
@@ -717,27 +868,29 @@ class EInkImageOptimizer(
         reqHeight: Int = 1600
     ): Bitmap? {
         return try {
+            val maxUriBytes = 50L * 1024L * 1024L
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, options)
-            }
-
-            var inSampleSize = 1
-            if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
-                val halfHeight = options.outHeight / 2
-                val halfWidth = options.outWidth / 2
-                while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
-                    inSampleSize *= 2
+            context.contentResolver.openInputStream(uri)?.use { raw ->
+                BoundedInputStream(raw, maxUriBytes).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, options)
                 }
             }
+            if (!isAllowedImageDimensions(options.outWidth, options.outHeight)) {
+                SafeLogger.w(tag, "Rejected oversized URI image (${options.outWidth}x${options.outHeight})")
+                return null
+            }
+
+            val inSampleSize = computeBoundedSampleSize(options.outWidth, options.outHeight, reqWidth, reqHeight)
 
             val decodeOptions = BitmapFactory.Options().apply {
                 this.inSampleSize = inSampleSize
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
 
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOptions)
+            context.contentResolver.openInputStream(uri)?.use { raw ->
+                BoundedInputStream(raw, maxUriBytes).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOptions)
+                }
             }
         } catch (e: Exception) {
             SafeLogger.e(tag, "Failed to decode bitmap from URI", e)
@@ -790,17 +943,8 @@ class EInkImageOptimizer(
         val cropX = (maxOffsetX * clampedPanX).roundToInt().coerceIn(0, maxOffsetX)
         val cropY = (maxOffsetY * clampedPanY).roundToInt().coerceIn(0, maxOffsetY)
 
-        var cropped: Bitmap? = null
-        var scaled: Bitmap? = null
         var resultBitmap: Bitmap? = null
         return try {
-            cropped = Bitmap.createBitmap(source, cropX, cropY, cropWidth, cropHeight)
-            scaled = cropped.scale(targetWidth, targetHeight)
-            if (cropped !== source && cropped !== scaled && !cropped.isRecycled) {
-                cropped.recycle()
-            }
-            cropped = null
-
             resultBitmap = createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565)
             val canvas = Canvas(resultBitmap)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -815,14 +959,16 @@ class EInkImageOptimizer(
             satMatrix.postConcat(contrastMatrix)
             paint.colorFilter = ColorMatrixColorFilter(satMatrix)
 
-            canvas.drawBitmap(scaled, 0f, 0f, paint)
-            scaled.recycle()
-            scaled = null
+            val srcRect = android.graphics.Rect(cropX, cropY, cropX + cropWidth, cropY + cropHeight)
+            val dstRect = android.graphics.Rect(0, 0, targetWidth, targetHeight)
+            canvas.drawBitmap(source, srcRect, dstRect, paint)
 
-            applyAtkinsonDithering(resultBitmap)
+            val dithered = applyAtkinsonDithering(resultBitmap, inPlace = true)
+            if (dithered === resultBitmap) {
+                resultBitmap = null
+            }
+            dithered
         } finally {
-            if (cropped != null && cropped !== source && !cropped.isRecycled) cropped.recycle()
-            if (scaled != null && scaled !== source && !scaled.isRecycled) scaled.recycle()
             if (resultBitmap != null && !resultBitmap.isRecycled) resultBitmap.recycle()
         }
     }
@@ -844,48 +990,125 @@ class EInkImageOptimizer(
             BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options)
             val rawWidth = options.outWidth
             val rawHeight = options.outHeight
-            if (rawWidth <= 0 || rawHeight <= 0) return null
+            if (!isAllowedImageDimensions(rawWidth, rawHeight)) return null
 
             val (w, h) = getTargetScreenDimensions(context)
-
-            var sampleSize = 1
-            while (rawWidth / (sampleSize * 2) >= w && rawHeight / (sampleSize * 2) >= h) {
-                sampleSize *= 2
-            }
-
+            val sampleSize = computeSleepSampleSize(rawWidth, rawHeight, w, h)
             val decodeOptions = BitmapFactory.Options().apply {
                 this.inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            var originalBitmap: Bitmap? = null
-            var processedBitmap: Bitmap? = null
-            try {
-                originalBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOptions)
-                    ?: return null
-
-                processedBitmap = processSleepScreenBitmap(
-                    source = originalBitmap,
-                    contrast = contrast,
-                    brightness = brightness,
-                    panX = panX,
-                    panY = panY,
-                    zoom = zoom,
-                    targetWidth = w,
-                    targetHeight = h
-                )
-
-                bitmapTo1BitBmp(processedBitmap)
-            } finally {
-                if (processedBitmap != null && processedBitmap !== originalBitmap && !processedBitmap.isRecycled) {
-                    processedBitmap.recycle()
-                }
-                if (originalBitmap != null && !originalBitmap.isRecycled) {
-                    originalBitmap.recycle()
-                }
-            }
+            val originalBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOptions)
+                ?: return null
+            finalizeSleepImage(originalBitmap, contrast, brightness, panX, panY, zoom, w, h)
         } catch (e: Exception) {
             SafeLogger.e(tag, "Failed to optimize sleep image", e)
             null
+        }
+    }
+
+    fun optimizeSleepImage(
+        file: File,
+        contrast: Float = 1.3f,
+        brightness: Float = -8f,
+        panX: Float = 0.5f,
+        panY: Float = 0.5f,
+        zoom: Float = 1.0f
+    ): ByteArray? {
+        return try {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, options)
+            val rawWidth = options.outWidth
+            val rawHeight = options.outHeight
+            if (!isAllowedImageDimensions(rawWidth, rawHeight)) return null
+
+            val (w, h) = getTargetScreenDimensions(context)
+            val sampleSize = computeSleepSampleSize(rawWidth, rawHeight, w, h)
+            val decodeOptions = BitmapFactory.Options().apply {
+                this.inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val originalBitmap = BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
+                ?: return null
+            finalizeSleepImage(originalBitmap, contrast, brightness, panX, panY, zoom, w, h)
+        } catch (e: Exception) {
+            SafeLogger.e(tag, "Failed to optimize sleep image file", e)
+            null
+        }
+    }
+
+    fun optimizeSleepImage(
+        openStream: () -> java.io.InputStream?,
+        contrast: Float = 1.3f,
+        brightness: Float = -8f,
+        panX: Float = 0.5f,
+        panY: Float = 0.5f,
+        zoom: Float = 1.0f
+    ): ByteArray? {
+        return try {
+            val maxSleepBytes = 50L * 1024L * 1024L
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            openStream()?.use { raw ->
+                BoundedInputStream(raw, maxSleepBytes).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, options)
+                }
+            } ?: return null
+            val rawWidth = options.outWidth
+            val rawHeight = options.outHeight
+            if (!isAllowedImageDimensions(rawWidth, rawHeight)) return null
+
+            val (w, h) = getTargetScreenDimensions(context)
+            val sampleSize = computeSleepSampleSize(rawWidth, rawHeight, w, h)
+            val decodeOptions = BitmapFactory.Options().apply {
+                this.inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val originalBitmap = openStream()?.use { raw ->
+                BoundedInputStream(raw, maxSleepBytes).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOptions)
+                }
+            } ?: return null
+            finalizeSleepImage(originalBitmap, contrast, brightness, panX, panY, zoom, w, h)
+        } catch (e: Exception) {
+            SafeLogger.e(tag, "Failed to optimize sleep image stream", e)
+            null
+        }
+    }
+
+    private fun computeSleepSampleSize(rawWidth: Int, rawHeight: Int, targetW: Int, targetH: Int): Int {
+        return computeBoundedSampleSize(rawWidth, rawHeight, targetW, targetH)
+    }
+
+    private fun finalizeSleepImage(
+        originalBitmap: Bitmap,
+        contrast: Float,
+        brightness: Float,
+        panX: Float,
+        panY: Float,
+        zoom: Float,
+        targetWidth: Int,
+        targetHeight: Int
+    ): ByteArray {
+        var processedBitmap: Bitmap? = null
+        try {
+            processedBitmap = processSleepScreenBitmap(
+                source = originalBitmap,
+                contrast = contrast,
+                brightness = brightness,
+                panX = panX,
+                panY = panY,
+                zoom = zoom,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight
+            )
+            return bitmapTo1BitBmp(processedBitmap)
+        } finally {
+            if (processedBitmap != null && processedBitmap !== originalBitmap && !processedBitmap.isRecycled) {
+                processedBitmap.recycle()
+            }
+            if (!originalBitmap.isRecycled) {
+                originalBitmap.recycle()
+            }
         }
     }
 
@@ -894,22 +1117,6 @@ class EInkImageOptimizer(
      */
     fun createSleepScreenBmp(bitmap: Bitmap): ByteArray {
         return bitmapTo1BitBmp(bitmap)
-    }
-
-    /**
-     * Saves a sleepscreen bitmap as a fast-loading JPEG to the specified file.
-     */
-    fun saveSleepScreenToFile(bitmap: Bitmap, outputFile: File): Boolean {
-        return try {
-            outputFile.parentFile?.mkdirs()
-            FileOutputStream(outputFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            }
-            true
-        } catch (e: Exception) {
-            SafeLogger.e(tag, "Failed to save sleepscreen bitmap", e)
-            false
-        }
     }
 
     /**
@@ -948,6 +1155,7 @@ class EInkImageOptimizer(
             // Grayscale conversion with E-Ink Contrast-Boost
             grayscaleBitmap = createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565)
             val canvas = Canvas(grayscaleBitmap)
+            canvas.drawColor(Color.WHITE)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
             val satMatrix = ColorMatrix().apply { setSaturation(0f) }

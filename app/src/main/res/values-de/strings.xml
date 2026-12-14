@@ -2,4 +2,40 @@
     <string name="app_name">CrossSend</string>
     <string name="share_target_title">Zu CrossPoint senden</string>
     <string name="status_disconnected">Nicht verbunden</string>
+    <string name="proc_action_open_browser">Im Browser öffnen</string>
+    <string name="proc_channel_action_name">CrossSend Anmeldung &amp; Aktion erforderlich</string>
+    <string name="proc_channel_action_desc">Benachrichtigungen, wenn eine Anmeldung oder Browser-Bestätigung erforderlich ist</string>
+    <string name="proc_success_pdf_xtch_transferred">PDF als Originallayout (XTCH) übertragen</string>
+    <string name="proc_success_pdf_xtch_saved">PDF als Originallayout (XTCH) gespeichert</string>
+
+    <!-- App-Einstellungen Redesign: Presets, Live-Vorschau & Bereiche -->
+    <string name="settings_section_presets">Lese-Presets &amp; Vorschau</string>
+    <string name="settings_preset_reading_focus">Lesefokus</string>
+    <string name="settings_preset_reading_focus_desc">Ausgewogene EPUB-Typografie &amp; kompakte Bilder</string>
+    <string name="settings_preset_magazine">Magazin</string>
+    <string name="settings_preset_magazine_desc">EPUB mit schärferen, größeren Artikelbildern</string>
+    <string name="settings_preset_original">Originallayout</string>
+    <string name="settings_preset_original_desc">Exaktes Website-Layout als XTCH-Seiten</string>
+    <string name="settings_preset_custom">Individuell</string>
+    <string name="settings_preset_custom_desc">Eigene Typografie- &amp; Bildeinstellungen</string>
+    <string name="settings_preview_title">E-Ink-Live-Vorschau</string>
+    <string name="settings_preview_sample_heading">Beispiel-Artikel</string>
+    <string name="settings_preview_sample_body">Klare E-Ink-Typografie und optimierte Bilder sorgen für ermüdungsfreies Lesen bei jedem Licht.</string>
+    <string name="settings_preview_sample_meta">%1$s · %2$d px · %3$d%% JPEG</string>
+    <string name="settings_fine_tuning_title">Feintuning</string>
+    <string name="settings_epub_typography_label">EPUB-Typografie</string>
+    <string name="settings_epub_font_scale">Schriftgröße: %1$d%%</string>
+    <string name="settings_epub_line_height">Zeilenabstand: %1$.2f×</string>
+    <string name="settings_epub_margin">Seitenrand: %1$.2f em</string>
+    <string name="settings_epub_typography_hint">Wird als Basis-Styling in EPUBs eingebettet; der CrossPoint-Reader kann weiter anpassen.</string>
+    <string name="settings_folders_unsaved_badge">Ungespeicherte Änderungen</string>
+    <string name="settings_third_party_cookies_title">Drittanbieter-Cookies erlauben</string>
+    <string name="settings_third_party_cookies_desc">Für manche SSO- oder externe Paywall-Logins im App-Browser nötig.</string>
+    <string name="settings_allow_vpn_bypass_title">Mobilfunk-Bypass bei aktivem VPN im AP-Modus erlauben</string>
+    <string name="settings_allow_vpn_bypass_desc">Wenn deaktiviert, umgeht CrossSend am Offline-Reader-Hotspot niemals ein aktives VPN.</string>
+    <string name="settings_auto_fetch_manifest_title">Artikel aus Reader-Sync-Manifest automatisch laden</string>
+    <string name="settings_auto_fetch_manifest_desc">Lädt unbekannte HTTPS-Artikel-URLs von der Reader-SD-Karte (zustandslos ohne Cookies).</string>
+    <string name="settings_section_advanced">Erweitert</string>
+    <string name="settings_debug_dumps_privacy_note">Wird lokal im App-Cache abgelegt (deaktiviert sich nach 24 Std. automatisch). E-Mails, Skripte und Secrets werden geschwärzt; von Backups ausgeschlossen.</string>
+    <string name="settings_lan_scan_not_found">Kein CrossPoint-Reader im Heimnetz gefunden.</string>
 </resources>

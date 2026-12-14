@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -26,6 +29,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,6 +48,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -54,7 +59,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,17 +73,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,12 +97,14 @@ import androidx.compose.ui.unit.dp
 import com.crosssend.app.R
 import com.crosssend.app.converter.DocumentProcessor
 import com.crosssend.app.converter.EInkImageOptimizer
+import com.crosssend.app.data.local.DomainHostUtils
 import com.crosssend.app.data.local.FeedArticleEntity
 import com.crosssend.app.data.local.FeedEntity
-import com.crosssend.app.sync.RssSyncWorker
 import com.crosssend.app.util.DateUtils
 import com.crosssend.app.util.RemoteImageLoader
 import org.jsoup.Jsoup
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -109,10 +125,11 @@ fun FeedsTab(
     nextPageUrlByFeedId: Map<Long, String> = emptyMap(),
     savedArticleUrls: Set<String> = emptySet(),
     savedNormalizedTitles: Set<String> = emptySet(),
+    previousLastOpenedAt: Long = 0L,
     previewArticle: FeedArticleEntity? = null,
     onRefresh: () -> Unit = {},
     onLoadMore: (FeedEntity) -> Unit = {},
-    onSaveArticle: (FeedArticleEntity) -> Unit = {},
+    onSaveArticle: (FeedArticleEntity, Boolean) -> Unit = { _, _ -> },
     onOpenArticlePreview: (FeedArticleEntity) -> Unit = {},
     onDismissArticlePreview: () -> Unit = {},
     onOpenOriginalUrl: (FeedArticleEntity) -> Unit = {},
@@ -122,10 +139,7 @@ fun FeedsTab(
     val context = LocalContext.current
     val resources = LocalResources.current
     val locale = LocalLocale.current.platformLocale
-
-    LaunchedEffect(Unit) {
-        RssSyncWorker.schedulePeriodicSync(context)
-    }
+    val haptics = LocalHapticFeedback.current
 
     val feedTitleMap = remember(feeds) {
         feeds.associate { it.id to it.title }
@@ -140,13 +154,22 @@ fun FeedsTab(
         return normalizedTitle.isNotEmpty() && savedNormalizedTitles.contains(normalizedTitle)
     }
 
+    fun isArticleNew(article: FeedArticleEntity): Boolean {
+        return previousLastOpenedAt > 0L && article.fetchedAt > previousLastOpenedAt
+    }
+
     fun formatArticleDate(article: FeedArticleEntity): String? {
         return if (article.publishedTimestamp > 0L) {
-            DateUtils.formatRelativeOrDate(Date(article.publishedTimestamp))
+            DateUtils.formatRelativeOrDate(
+                Date(article.publishedTimestamp),
+                resources = resources,
+                locale = locale
+            )
         } else {
             article.pubDate?.takeIf { it.isNotBlank() }
         }
     }
+    val bottomListClearance = 88.dp
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -286,7 +309,8 @@ fun FeedsTab(
                     items = articles,
                     key = { index, article ->
                         if (article.id != 0L) article.id else "${article.feedId}_${article.link}_$index"
-                    }
+                    },
+                    contentType = { _, _ -> "feed_grid_card" }
                 ) { _, article ->
                     val isSaving = savingArticleLinks.contains(article.link)
                     val isAlreadySaved = isArticleSaved(article)
@@ -302,7 +326,9 @@ fun FeedsTab(
                         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            val firstImg = extractFirstImageUrl(article)
+                            val firstImg = remember(article.id, article.imageUrlsJoined) {
+                                extractFirstImageUrl(article)
+                            }
                             if (firstImg != null) {
                                 RssArticleThumbnail(
                                     imageUrl = firstImg,
@@ -333,10 +359,21 @@ fun FeedsTab(
                                     .fillMaxWidth()
                                     .padding(10.dp)
                             ) {
-                                FeedSourceBadge(
-                                    sourceTitle = feedTitle,
-                                    modifier = Modifier.padding(bottom = 6.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    if (isArticleNew(article)) {
+                                        FeedNewBadge()
+                                    }
+                                    FeedSourceBadge(
+                                        sourceTitle = feedTitle,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                }
 
                                 Text(
                                     text = article.title,
@@ -348,9 +385,11 @@ fun FeedsTab(
 
                                 Spacer(modifier = Modifier.height(4.dp))
 
-                                val displayDate = formatArticleDate(article)
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
+                                val displayDate = remember(article.id, article.publishedTimestamp, article.pubDate, locale) {
+                                    formatArticleDate(article)
+                                }
+                                FlowRow(
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     if (!displayDate.isNullOrBlank()) {
@@ -381,6 +420,7 @@ fun FeedsTab(
                                     horizontalArrangement = Arrangement.End
                                 ) {
                                     if (isSaving) {
+                                        val savingCd = stringResource(R.string.feeds_article_saving)
                                         FilledTonalButton(
                                             onClick = { },
                                             enabled = false,
@@ -389,8 +429,9 @@ fun FeedsTab(
                                             modifier = Modifier
                                                 .defaultMinSize(minHeight = 36.dp)
                                                 .minimumInteractiveComponentSize()
+                                                .semantics { contentDescription = savingCd }
                                         ) {
-                                            LoadingIndicator(
+                                            CircularWavyProgressIndicator(
                                                 modifier = Modifier.size(12.dp),
                                                 color = MaterialTheme.colorScheme.primary
                                             )
@@ -417,7 +458,10 @@ fun FeedsTab(
                                         }
                                     } else {
                                         FilledTonalButton(
-                                            onClick = { onSaveArticle(article) },
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onSaveArticle(article, false)
+                                            },
                                             shape = MaterialTheme.shapes.extraSmall,
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                             modifier = Modifier
@@ -426,7 +470,7 @@ fun FeedsTab(
                                         ) {
                                             Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
                                             Spacer(modifier = Modifier.width(3.dp))
-                                            Text(stringResource(R.string.feeds_badge_epub), style = MaterialTheme.typography.labelSmall)
+                                            Text(stringResource(R.string.feeds_action_send), style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
                                 }
@@ -435,7 +479,7 @@ fun FeedsTab(
                     }
                 }
 
-                item(span = { GridItemSpan(maxLineSpan) }) {
+                item(span = { GridItemSpan(maxLineSpan) }, contentType = "footer") {
                     FeedPaginationFooter(
                         selectedFeed = selectedFeed,
                         articleCount = articles.size,
@@ -447,8 +491,8 @@ fun FeedsTab(
                     )
                 }
 
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Spacer(modifier = Modifier.height(100.dp))
+                item(span = { GridItemSpan(maxLineSpan) }, contentType = "spacer") {
+                    Spacer(modifier = Modifier.height(bottomListClearance))
                 }
             }
         } else {
@@ -456,13 +500,14 @@ fun FeedsTab(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
-                item { Spacer(modifier = Modifier.height(4.dp)) }
+                item(contentType = "spacer") { Spacer(modifier = Modifier.height(4.dp)) }
 
                 itemsIndexed(
                     items = articles,
                     key = { index, article ->
                         if (article.id != 0L) article.id else "${article.feedId}_${article.link}_$index"
-                    }
+                    },
+                    contentType = { _, _ -> "feed_list_card" }
                 ) { _, article ->
                     val isSaving = savingArticleLinks.contains(article.link)
                     val isAlreadySaved = isArticleSaved(article)
@@ -488,17 +533,22 @@ fun FeedsTab(
                                 verticalAlignment = Alignment.Top
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    FlowRow(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
+                                        if (isArticleNew(article)) {
+                                            FeedNewBadge()
+                                        }
                                         FeedSourceBadge(
                                             sourceTitle = feedTitle,
-                                            modifier = Modifier.weight(1f, fill = false)
+                                            modifier = Modifier.widthIn(max = 180.dp)
                                         )
 
-                                        val displayDate = formatArticleDate(article)
+                                        val displayDate = remember(article.id, article.publishedTimestamp, article.pubDate, locale) {
+                                            formatArticleDate(article)
+                                        }
                                         if (!displayDate.isNullOrBlank()) {
                                             Text(
                                                 text = "·",
@@ -544,10 +594,13 @@ fun FeedsTab(
                                         )
                                     }
 
-                                    article.author?.let { author ->
+                                    val formattedAuthor = remember(article.author, article.link) {
+                                        DomainHostUtils.formatAuthorWithHost(article.author, article.link)
+                                    }
+                                    if (!formattedAuthor.isNullOrBlank()) {
                                         Spacer(modifier = Modifier.height(3.dp))
                                         Text(
-                                            text = stringResource(R.string.feeds_by_author, author),
+                                            text = stringResource(R.string.feeds_by_author, formattedAuthor),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                                             maxLines = 1,
@@ -556,7 +609,9 @@ fun FeedsTab(
                                     }
                                 }
 
-                                val firstImg = extractFirstImageUrl(article)
+                                val firstImg = remember(article.id, article.imageUrlsJoined) {
+                                    extractFirstImageUrl(article)
+                                }
                                 if (!firstImg.isNullOrBlank()) {
                                     RssArticleThumbnail(
                                         imageUrl = firstImg,
@@ -605,13 +660,16 @@ fun FeedsTab(
                                     }
                                 } else {
                                     FilledTonalButton(
-                                        onClick = { onSaveArticle(article) },
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onSaveArticle(article, false)
+                                        },
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                                     ) {
                                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text(stringResource(R.string.feeds_btn_save), style = MaterialTheme.typography.labelMedium)
+                                        Text(stringResource(R.string.feeds_action_send), style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
@@ -619,7 +677,7 @@ fun FeedsTab(
                     }
                 }
 
-                item {
+                item(contentType = "footer") {
                     FeedPaginationFooter(
                         selectedFeed = selectedFeed,
                         articleCount = articles.size,
@@ -631,8 +689,8 @@ fun FeedsTab(
                     )
                 }
 
-                item {
-                    Spacer(modifier = Modifier.height(100.dp))
+                item(contentType = "spacer") {
+                    Spacer(modifier = Modifier.height(bottomListClearance))
                 }
             }
         }
@@ -644,7 +702,7 @@ fun FeedsTab(
             when {
                 article.publishedTimestamp > 0L -> {
                     val date = Date(article.publishedTimestamp)
-                    val relative = DateUtils.formatRelativeOrDate(date)
+                    val relative = DateUtils.formatRelativeOrDate(date, resources = resources, locale = locale)
                     val medium = DateFormat.getDateInstance(DateFormat.MEDIUM, locale).format(date)
                     if (relative == medium) relative else "$relative · $medium"
                 }
@@ -660,7 +718,7 @@ fun FeedsTab(
             isAlreadySaved = isArticleSaved(article),
             onDismiss = onDismissArticlePreview,
             onOpenOriginal = { onOpenOriginalUrl(article) },
-            onSendToReader = { onSaveArticle(article) }
+            onSendToReader = { useOriginalLayout -> onSaveArticle(article, useOriginalLayout) }
         )
     }
 }
@@ -726,13 +784,23 @@ fun FeedArticlePreviewSheet(
     isAlreadySaved: Boolean,
     onDismiss: () -> Unit,
     onOpenOriginal: () -> Unit,
-    onSendToReader: () -> Unit,
+    onSendToReader: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val resources = LocalResources.current
+    val haptics = LocalHapticFeedback.current
+    var useOriginalLayout by rememberSaveable(article.id, article.link) { mutableStateOf(false) }
     val firstImg = remember(article.imageUrlsJoined) { extractFirstImageUrl(article) }
-    val excerptText = remember(article.id, article.description, article.contentHtml, article.title) {
-        extractArticleExcerpt(article)
+    val excerptText by produceState<String?>(
+        initialValue = null,
+        article.id,
+        article.description,
+        article.contentHtml,
+        article.title
+    ) {
+        value = withContext(Dispatchers.Default) {
+            extractArticleExcerpt(article)
+        }
     }
     val canOpenOriginal = remember(article.link) {
         val normalized = DocumentProcessor.normalizeExternalHttpsUrl(article.link)
@@ -792,10 +860,13 @@ fun FeedArticlePreviewSheet(
                 fontWeight = FontWeight.Bold
             )
 
-            article.author?.takeIf { it.isNotBlank() }?.let { author ->
+            val formattedAuthor = remember(article.author, article.link) {
+                DomainHostUtils.formatAuthorWithHost(article.author, article.link)
+            }
+            if (!formattedAuthor.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = stringResource(R.string.feeds_by_author, author),
+                    text = stringResource(R.string.feeds_by_author, formattedAuthor),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -816,10 +887,11 @@ fun FeedArticlePreviewSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Spacer(modifier = Modifier.height(14.dp))
 
+            val resolvedExcerpt = excerptText.orEmpty()
             Text(
-                text = excerptText.ifBlank { resources.getString(R.string.feed_preview_excerpt_fallback) },
+                text = resolvedExcerpt.ifBlank { resources.getString(R.string.feed_preview_excerpt_fallback) },
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (excerptText.isBlank()) {
+                color = if (resolvedExcerpt.isBlank()) {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
                     MaterialTheme.colorScheme.onSurface
@@ -859,7 +931,7 @@ fun FeedArticlePreviewSheet(
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
                         ) {
-                            LoadingIndicator(
+                            CircularWavyProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -890,9 +962,43 @@ fun FeedArticlePreviewSheet(
                         }
                     }
                     else -> {
+                        Text(
+                            text = stringResource(R.string.feeds_preview_format_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = !useOriginalLayout,
+                                onClick = { useOriginalLayout = false },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.preview_mode_reader),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            SegmentedButton(
+                                selected = useOriginalLayout,
+                                onClick = { useOriginalLayout = true },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.preview_mode_original),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                         Button(
-                            onClick = onSendToReader,
-                            shape = RoundedCornerShape(14.dp),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onSendToReader(useOriginalLayout)
+                            },
+                            shapes = ButtonDefaults.shapes(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
@@ -980,8 +1086,9 @@ fun RssArticleThumbnail(
 
     val bmp = bitmap
     if (bmp != null) {
+        val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
         Image(
-            bitmap = bmp.asImageBitmap(),
+            bitmap = imageBitmap,
             contentDescription = null,
             contentScale = contentScale,
             modifier = modifier
@@ -1008,18 +1115,16 @@ fun AddFeedDialog(
     modifier: Modifier = Modifier,
     isAdding: Boolean = false
 ) {
-    var feedUrl by remember { mutableStateOf("") }
-    var customTitle by remember { mutableStateOf("") }
+    var feedUrl by rememberSaveable { mutableStateOf("") }
+    var customTitle by rememberSaveable { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = { if (!isAdding) onDismiss() },
-        modifier = modifier,
+        modifier = modifier.imePadding(),
         title = { Text(stringResource(R.string.feeds_dialog_add_title), fontWeight = FontWeight.Bold) },
         text = {
             Column(
-                modifier = Modifier
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
+                modifier = Modifier.verticalScroll(rememberScrollState())
             ) {
                 Text(
                     text = stringResource(R.string.feeds_dialog_add_instruction),
@@ -1050,10 +1155,11 @@ fun AddFeedDialog(
             FilledTonalButton(
                 onClick = { onAddFeed(feedUrl, customTitle) },
                 enabled = !isAdding,
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp)
             ) {
                 if (isAdding) {
-                    LoadingIndicator(modifier = Modifier.size(16.dp))
+                    CircularWavyProgressIndicator(modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                 }
                 Text(stringResource(R.string.feeds_dialog_btn_subscribe))
@@ -1063,10 +1169,31 @@ fun AddFeedDialog(
             TextButton(
                 onClick = onDismiss,
                 enabled = !isAdding,
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp)
             ) {
                 Text(stringResource(R.string.feeds_dialog_btn_cancel))
             }
         }
     )
+}
+
+@Composable
+private fun FeedNewBadge(
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primary,
+        contentColor = MaterialTheme.colorScheme.onPrimary
+    ) {
+        Text(
+            text = stringResource(R.string.feeds_badge_new),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+        )
+    }
 }

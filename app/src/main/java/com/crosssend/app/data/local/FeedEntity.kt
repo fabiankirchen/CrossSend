@@ -1,9 +1,13 @@
 package com.crosssend.app.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "feeds")
+@Entity(
+    tableName = "feeds",
+    indices = [Index("addedAt")]
+)
 data class FeedEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
@@ -12,5 +16,7 @@ data class FeedEntity(
     val description: String? = null,
     val iconUrl: String? = null,
     val addedAt: Long = System.currentTimeMillis(),
-    val lastFetchedAt: Long = 0L
+    val lastFetchedAt: Long = 0L,
+    val etag: String? = null,
+    val lastModified: String? = null
 )

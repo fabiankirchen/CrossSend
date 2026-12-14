@@ -200,4 +200,60 @@ class SyncManifestCodecTest {
         assertEquals(SyncManifestStatus.ACTIVE, merged.first().status)
         assertEquals(3000L, merged.first().updatedAt)
     }
+
+    @Test
+    fun `toJson omits title author and excerpt for archived tombstone entries`() {
+        val archivedEntry = SyncManifestEntry(
+            key = "https://example.com/archived-post",
+            type = DocumentType.ARTICLE,
+            sourceUrl = "https://example.com/archived-post",
+            title = "Secret Title",
+            author = "Secret Author",
+            renderMode = RenderMode.READER,
+            fileName = "archived.epub",
+            remotePath = "/crosssend/articles/archived.epub",
+            excerpt = "Secret Excerpt",
+            status = SyncManifestStatus.ARCHIVED,
+            createdAt = 1_000L,
+            updatedAt = 2_000L
+        )
+        val json = SyncManifestCodec.toJson(
+            SyncManifest(version = 1, updatedAt = 2_000L, entries = listOf(archivedEntry))
+        )
+        assertTrue(!json.contains("Secret Title"))
+        assertTrue(!json.contains("Secret Author"))
+        assertTrue(!json.contains("Secret Excerpt"))
+        assertTrue(!json.contains("https://example.com/archived-post"))
+        assertTrue(json.contains("\"status\":\"ARCHIVED\""))
+        assertTrue(json.contains("/crosssend/articles/archived.epub"))
+
+        val parsed = SyncManifestCodec.parse(json)
+        assertNotNull(parsed)
+        assertEquals(1, parsed!!.entries.size)
+        val parsedEntry = parsed.entries.first()
+        assertEquals(SyncManifestStatus.ARCHIVED, parsedEntry.status)
+        assertNull(parsedEntry.sourceUrl)
+        assertEquals("/crosssend/articles/archived.epub", parsedEntry.key)
+        assertNull(parsedEntry.author)
+        assertNull(parsedEntry.excerpt)
+    }
+
+    @Test
+    fun `fromDocumentEntity returns null for processing and failed documents`() {
+        val processingDoc = DocumentEntity(
+            id = 1L,
+            title = "Loading Article",
+            sourceUrl = "https://example.com/loading",
+            type = DocumentType.ARTICLE,
+            localPath = "",
+            fileName = "",
+            remotePath = "",
+            fileSizeBytes = 0L,
+            syncStatus = SyncStatus.PROCESSING
+        )
+        assertNull(SyncManifestCodec.fromDocumentEntity(processingDoc))
+
+        val failedDoc = processingDoc.copy(syncStatus = SyncStatus.FAILED)
+        assertNull(SyncManifestCodec.fromDocumentEntity(failedDoc))
+    }
 }

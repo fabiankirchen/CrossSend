@@ -4,15 +4,6 @@
     <string name="wifi_error_connection">Verbindungsfehler</string>
 
     <!-- Toasts and status messages -->
-    <string name="dev_invalid_plugin_name">Ungültiger Plugin-Name</string>
-    <string name="dev_plugin_installed_success">„%1$s“ erfolgreich installiert!</string>
-    <string name="dev_plugin_install_failed">Installation von „%1$s“ fehlgeschlagen</string>
-    <string name="dev_plugin_install_error">Fehler bei Installation: %1$s</string>
-    <string name="dev_plugin_status_toggled">%1$s %2$s</string>
-    <string name="dev_plugin_enabled">aktiviert</string>
-    <string name="dev_plugin_disabled">deaktiviert</string>
-    <string name="dev_plugins_folder_ready">Ordner /plugins auf SD-Karte bereit!</string>
-    <string name="dev_plugins_folder_create_failed">Konnte Ordner /plugins nicht erstellen</string>
     <string name="dev_file_upload_success">„%1$s“ erfolgreich hochgeladen!</string>
     <string name="dev_file_upload_failed">Upload von „%1$s“ fehlgeschlagen</string>
     <string name="dev_file_upload_error">Fehler beim Upload: %1$s</string>
@@ -24,22 +15,15 @@
     <string name="dev_setting_saved">%1$s gespeichert</string>
     <string name="dev_setting_save_error">Fehler beim Speichern: %1$s</string>
     <string name="dev_settings_saved">Einstellungen gespeichert</string>
-    <string name="dev_settings_save_failed">Fehler beim Speichern</string>
     <string name="dev_item_deleted">„%1$s“ gelöscht</string>
     <string name="dev_delete_failed">Löschen fehlgeschlagen</string>
-    <string name="dev_invalid_json">Ungültiges JSON</string>
 
     <!-- Top Bar &amp; Navigation -->
     <string name="dev_title_sd_card">SD-Karte</string>
     <string name="dev_title_device_settings">Geräte-Einstellungen</string>
-    <string name="dev_title_plugin_store">Plugin-Store</string>
-    <string name="dev_title_plugin_config">Plugin-Einstellungen · %1$s</string>
-    <string name="dev_title_store_catalog">Offizieller Katalog · itsthisjustin/sd-plugins</string>
     <string name="dev_title_web_ui">CrossPoint Web-UI</string>
     <string name="dev_action_back">Zurück</string>
     <string name="dev_action_refresh">Aktualisieren</string>
-    <string name="dev_action_reload_plugin">Plugin neu laden</string>
-    <string name="dev_action_refresh_catalog">Katalog aktualisieren</string>
 
     <!-- Floating Action Button -->
     <string name="dev_upload_file">Datei hochladen</string>
@@ -102,39 +86,9 @@
 
     <!-- SD Plugins Card -->
     <string name="dev_plugins_section_title">SD-Plugins (Apps &amp; Widgets)</string>
-    <string name="dev_plugins_section_desc">Erweiterungen auf der SD-Karte (/plugins/), z. B. Sleepscreen-Wetter, Zitate oder RSS-Widgets.</string>
-    <string name="dev_btn_store">Store</string>
-    <string name="dev_no_plugins_title">Keine Plugins im Ordner /plugins/</string>
-    <string name="dev_no_plugins_desc">SD-Plugins werden in /plugins/ gespeichert (z. B. mit manifest.json und config.json). Du kannst Plugins direkt aus dem Online-Katalog installieren oder Dateien im Explorer hochladen.</string>
-    <string name="dev_btn_plugin_store_github">Plugin Store (GitHub)</string>
-    <string name="dev_btn_create_folder">Ordner erstellen</string>
+    <string name="dev_plugins_webui_desc">Verwalte SD-Plugins und den CrossPoint Plugin Hub direkt im integrierten /plugins-Webinterface deines Readers (CrossPoint 2.0 &amp; 2.1+).</string>
+    <string name="dev_btn_open_plugins_webui">Plugins im Web-UI öffnen</string>
     <string name="dev_btn_files">Dateien</string>
-    <string name="dev_btn_configure">Konfigurieren</string>
-
-    <!-- Plugin Store Subpage -->
-    <string name="dev_search_plugins_placeholder">Plugins durchsuchen…</string>
-    <string name="dev_filter_all">Alle (%1$d)</string>
-    <string name="dev_filter_installed">Installiert (%1$d)</string>
-    <string name="dev_filter_available">Verfügbar</string>
-    <string name="dev_loading_catalog">Lade Plugin-Katalog…</string>
-    <string name="dev_catalog_empty_or_failed">Katalog konnte nicht geladen werden oder ist leer.</string>
-    <string name="dev_no_plugins_matching_filter">Keine Plugins für diesen Filter gefunden.</string>
-    <string name="dev_author_by">von %1$s · v%2$s</string>
-    <string name="dev_unknown_author">Unbekannt</string>
-    <string name="dev_badge_update_available">Update verfügbar</string>
-    <string name="dev_badge_installed">Installiert</string>
-    <string name="dev_btn_installing">Installiere…</string>
-    <string name="dev_btn_update">Aktualisieren</string>
-    <string name="dev_btn_reinstall">Erneut installieren</string>
-    <string name="dev_btn_install">Installieren</string>
-
-    <!-- Plugin Config Subpage -->
-    <string name="dev_chip_web_ui">Web-Oberfläche</string>
-    <string name="dev_chip_json_editor">JSON-Editor</string>
-    <string name="dev_config_json_title">Konfigurations-JSON</string>
-    <string name="dev_btn_format">Formatieren</string>
-    <string name="dev_file_label">Datei: %1$s</string>
-    <string name="dev_version_author">Version %1$s · von %2$s</string>
 
     <!-- App Settings Screen & Device Tabs -->
     <string name="settings_screen_title">App-Einstellungen</string>
@@ -151,8 +105,12 @@
     <string name="settings_xtch_zoom_label">Web-Schriftgröße: %1$d%%</string>
     <string name="settings_xtch_lighten_dark">Dunkle Websites für E-Ink aufhellen</string>
     <string name="settings_xtch_lighten_dark_desc">Wandelt dunkle Website-Designs in helles Papier um</string>
-    <string name="settings_xtch_page_numbers">Seitenzahlen in Fußzeile anzeigen</string>
-    <string name="settings_xtch_page_numbers_desc">Zeigt unten auf jeder Seite dezent „1 / 12“ an</string>
+    <string name="settings_xtch_footer_label">Fußzeilen-Anzeige</string>
+    <string name="settings_xtch_footer_desc">Zeigt unten auf jeder Seite einen klaren E-Ink-Fortschrittsbalken, Seitenzahlen oder beides</string>
+    <string name="settings_xtch_footer_off">Aus</string>
+    <string name="settings_xtch_footer_bar">Balken</string>
+    <string name="settings_xtch_footer_number">Zahl</string>
+    <string name="settings_xtch_footer_both">Beides</string>
     <string name="settings_section_domains">Gespeicherte Website-Regeln</string>
     <string name="settings_domains_empty">Noch keine Website-Regeln gespeichert. Schalte in einer Artikelvorschau um, um den Modus für diese Domain zu merken.</string>
     <string name="settings_domain_reset">Regel entfernen</string>
@@ -170,26 +128,10 @@
     <string name="dev_font_upload_success">Schriftart „%1$s“ hochgeladen!</string>
     <string name="dev_font_upload_failed">Schrift-Upload fehlgeschlagen: %1$s</string>
     <string name="dev_font_invalid_format">Bitte wähle eine .cpfont-, .ttf-, .otf- oder .ttc-Datei.</string>
-    <string name="dev_plugin_unsafe_url">Unsichere oder nicht-HTTPS Plugin-URL blockiert.</string>
     <string name="dev_value_not_set">Nicht festgelegt</string>
-    <string name="dev_plugin_source_host">Quelle: %1$s</string>
-    <string name="dev_plugin_third_party_badge">Drittanbieter-Host</string>
-    <string name="dev_plugin_third_party_dialog_title">Drittanbieter-Plugin installieren?</string>
-    <string name="dev_plugin_third_party_dialog_msg">„%1$s“ wird auf einem externen Server (%2$s) gehostet, nicht auf GitHub. Installiere nur Plugins aus vertrauenswürdigen Quellen.</string>
-    <string name="dev_plugin_no_checksum_warning">Hinweis: Dieser Katalog-Eintrag enthält keine SHA-256-Prüfsumme zur Integritätsprüfung.</string>
-    <string name="dev_plugin_third_party_confirm">Trotzdem installieren</string>
-    <string name="dev_plugin_checksum_mismatch">Prüfsummenprüfung für %1$s fehlgeschlagen</string>
-    <string name="dev_plugin_cap_label">Berechtigungen: %1$s</string>
-    <string name="dev_plugin_cap_none">Keine Berechtigungen deklariert</string>
-    <string name="dev_plugin_cap_allow_crypto">Crypto-API erlauben</string>
     <string name="dev_category_general">Allgemein</string>
     <string name="dev_category_device">Gerät</string>
     <string name="dev_unit_minutes">\u0020Min.</string>
-    <string name="dev_plugin_start_error">Fehler beim Starten des Plugins:\u0020</string>
-    <string name="dev_plugin_default_description">CrossPoint SD-Plugin</string>
-    <string name="dev_plugin_mount">Mount: %1$s</string>
-    <string name="dev_plugin_protected_content_desc">Fulfill geschützte Bücher (Adobe / ByteBooks) direkt über das Smartphone ohne Reader-WLAN.</string>
-    <string name="dev_config_json_file_label">config.json</string>
     <string name="dev_settings_cat_cloud">KOReader &amp; Cloud-Sync</string>
     <string name="dev_settings_cat_reader">Leseerlebnis &amp; Typografie</string>
     <string name="dev_settings_cat_display">Anzeige &amp; Bildschirmschoner</string>
@@ -201,4 +143,203 @@
     <string name="device_hardware_profile_saved">Hardware-Profil auf %1$s gesetzt</string>
     <string name="device_quick_address_saved">Reader-Adresse aktualisiert: %1$s</string>
     <string name="device_error_invalid_address">Ungültige Reader-Adresse. Nur lokale LAN-IPs oder .local-Hosts erlaubt.</string>
+    <string name="dev_error_troubleshooting_steps">Fehlerbehebung:\n1. Ist WLAN am CrossPoint-Reader aktiviert?\n2. Befinden sich Handy und Reader im selben WLAN, oder Hotspot-Modus testen.</string>
+
+    <!-- Lokale Netzwerk-Berechtigung (Android 17+) -->
+    <string name="dev_local_network_permission_title">Berechtigung für lokales Netzwerk erforderlich</string>
+    <string name="dev_local_network_permission_desc">Android 17 benötigt Zugriff auf das lokale Netzwerk, um deinen CrossPoint-Reader im Heimnetz-WLAN zu finden.</string>
+    <string name="dev_local_network_permission_btn">Berechtigung erteilen</string>
+    <string name="dev_local_network_open_settings_btn">App-Einstellungen</string>
+
+    <!-- Reader-Einstellungen: Optionen & Beschriftungen -->
+    <string name="dev_opt_match_filename">Dateiname (Filename)</string>
+    <string name="dev_opt_match_title">Buchtitel (Title)</string>
+    <string name="dev_opt_match_path">Vollständiger Pfad</string>
+    <string name="dev_opt_match_filename_short">Dateiname</string>
+    <string name="dev_opt_match_path_short">Pfad</string>
+    <string name="dev_opt_meta_disabled">Deaktiviert</string>
+    <string name="dev_opt_meta_progress">Nur Lesefortschritt</string>
+    <string name="dev_opt_meta_complete">Vollständige Metadaten</string>
+    <string name="dev_opt_meta_progress_short">Fortschritt</string>
+    <string name="dev_opt_meta_complete_short">Vollständig</string>
+    <string name="dev_opt_sync_pull">Nur Abrufen (Pull)</string>
+    <string name="dev_opt_sync_push">Nur Senden (Push)</string>
+    <string name="dev_opt_sync_two_way">Beidseitig (2-Wege-Sync)</string>
+    <string name="dev_opt_sync_two_way_short">2-Wege</string>
+    <string name="dev_opt_clock_off">Aus</string>
+    <string name="dev_opt_clock_12h">12-Stunden-Format</string>
+    <string name="dev_opt_clock_24h">24-Stunden-Format</string>
+    <string name="dev_opt_sleep_5">5 Minuten</string>
+    <string name="dev_opt_sleep_10">10 Minuten</string>
+    <string name="dev_opt_sleep_15">15 Minuten</string>
+    <string name="dev_opt_sleep_30">30 Minuten</string>
+    <string name="dev_opt_sleep_never">Nie (Aus)</string>
+    <string name="dev_opt_sleep_never_short">Nie</string>
+    <string name="dev_opt_sleep_minutes_short">%1$s Min.</string>
+    <string name="dev_opt_rot_0">Hochformat (0°)</string>
+    <string name="dev_opt_rot_90">Querformat (90°)</string>
+    <string name="dev_opt_rot_180">Kopfstehend (180°)</string>
+    <string name="dev_opt_rot_270">Querformat (270°)</string>
+    <string name="dev_opt_classic">Klassisch (Classic)</string>
+    <string name="dev_opt_lyra">Lyra</string>
+    <string name="dev_opt_lyra_extended">Lyra Erweitert</string>
+    <string name="dev_opt_roundedraff">Rounded Raff</string>
+    <string name="dev_opt_dark">Dunkel (Schwarz)</string>
+    <string name="dev_opt_light">Hell (Weiß)</string>
+    <string name="dev_opt_custom">Eigenes Bild</string>
+    <string name="dev_opt_cover">Aktuelles Buch-Cover</string>
+    <string name="dev_opt_cover_custom">Cover, sonst Bild</string>
+    <string name="dev_opt_none">Keiner</string>
+    <string name="dev_opt_quick_resume">Schnell-Fortsetzen</string>
+    <string name="dev_opt_transparent">Transparent</string>
+    <string name="dev_opt_fit">Einpassen (Fit)</string>
+    <string name="dev_opt_crop">Zuschneiden (Crop)</string>
+    <string name="dev_opt_contrast">Hoher Kontrast</string>
+    <string name="dev_opt_inverted">Invertiert</string>
+    <string name="dev_opt_in_reader">Nur beim Lesen</string>
+    <string name="dev_opt_always">Immer</string>
+    <string name="dev_opt_1_page">Jede Seite</string>
+    <string name="dev_opt_5_pages">Alle 5 Seiten</string>
+    <string name="dev_opt_10_pages">Alle 10 Seiten</string>
+    <string name="dev_opt_15_pages">Alle 15 Seiten</string>
+    <string name="dev_opt_30_pages">Alle 30 Seiten</string>
+    <string name="dev_opt_noto_serif">Noto Serif (Standard)</string>
+    <string name="dev_opt_noto_sans">Noto Sans</string>
+    <string name="dev_opt_16_pt">16 pt (Standard)</string>
+    <string name="dev_opt_tight">Eng (Tight)</string>
+    <string name="dev_opt_normal">Normal</string>
+    <string name="dev_opt_wide">Weit (Wide)</string>
+    <string name="dev_opt_extra_wide">Sehr weit</string>
+    <string name="dev_opt_justify">Blocksatz</string>
+    <string name="dev_opt_left">Linksbündig</string>
+    <string name="dev_opt_center">Zentriert</string>
+    <string name="dev_opt_right">Rechtsbündig</string>
+    <string name="dev_opt_books_style">Buch-Standard</string>
+    <string name="dev_opt_display">Bilder anzeigen</string>
+    <string name="dev_opt_placeholder">Platzhalter anzeigen</string>
+    <string name="dev_opt_suppress">Bilder ausblenden</string>
+    <string name="dev_opt_list">Listenansicht</string>
+    <string name="dev_opt_toolbar">Symbolleiste</string>
+    <string name="dev_opt_prev_next">Oben: Zurück / Unten: Vor</string>
+    <string name="dev_opt_next_prev">Oben: Vor / Unten: Zurück</string>
+    <string name="dev_opt_on">Ein</string>
+    <string name="dev_opt_tap">Tippen (Tap)</string>
+    <string name="dev_opt_swipe">Wischen (Swipe)</string>
+    <string name="dev_opt_inverted_tap">Invertiertes Tippen</string>
+    <string name="dev_opt_chapter_skip">Kapitel überspringen</string>
+    <string name="dev_opt_orientation_change">Ausrichtung drehen</string>
+    <string name="dev_opt_kosync">KOSync ausführen</string>
+    <string name="dev_opt_bookmark">Lesezeichen</string>
+    <string name="dev_opt_dictionary">Wörterbuch</string>
+    <string name="dev_opt_ignore">Ignorieren</string>
+    <string name="dev_opt_sleep">Standby</string>
+    <string name="dev_opt_page_turn">Seite umblättern</string>
+    <string name="dev_opt_refresh_screen">Bildschirm auffrischen</string>
+    <string name="dev_opt_footnotes">Fußnoten</string>
+    <string name="dev_opt_confirm">Bestätigen</string>
+    <string name="dev_opt_dithered">Gerastert (S/W)</string>
+
+    <string name="dev_setting_sleep_screen">Ruhebildschirm</string>
+    <string name="dev_setting_sleep_cover_mode">Cover-Skalierung im Standby</string>
+    <string name="dev_setting_sleep_cover_filter">Cover-Filter im Standby</string>
+    <string name="dev_setting_quick_resume">Schnell-Fortsetzen bei Timeout</string>
+    <string name="dev_setting_hide_battery">Akkustand in %</string>
+    <string name="dev_setting_refresh_freq">Bildschirm-Auffrischungsrate</string>
+    <string name="dev_setting_ui_theme">Design-Theme</string>
+    <string name="dev_setting_night_mode">Nachtmodus (Invertieren)</string>
+    <string name="dev_setting_font_family">Schriftart im Reader</string>
+    <string name="dev_setting_ui_font">Oberflächenschrift</string>
+    <string name="dev_setting_save_vocabulary">Wörterbuch-Verlauf speichern</string>
+    <string name="dev_setting_paragraph_indentation">Absatzeinzug</string>
+    <string name="dev_setting_font_size">Schriftgröße</string>
+    <string name="dev_setting_line_spacing">Zeilenabstand</string>
+    <string name="dev_setting_screen_margin">Seitenrand</string>
+    <string name="dev_setting_paragraph_alignment">Textausrichtung</string>
+    <string name="dev_setting_embedded_style">Buch-eigenes Stylesheet nutzen</string>
+    <string name="dev_setting_focus_reading">Fokus-Lesemodus (Bionic)</string>
+    <string name="dev_setting_hyphenation">Silbentrennung</string>
+    <string name="dev_setting_reading_orientation">Leseausrichtung</string>
+    <string name="dev_setting_extra_paragraph_spacing">Zusätzlicher Absatzabstand</string>
+    <string name="dev_setting_text_aa">Text-Kantenglättung</string>
+    <string name="dev_setting_images">Bilder in Büchern</string>
+    <string name="dev_setting_menu_style">Menüstil im Reader</string>
+    <string name="dev_setting_side_buttons">Seitentasten-Belegung</string>
+    <string name="dev_setting_touch_controls">Touch-Gesten beim Lesen</string>
+    <string name="dev_setting_long_press">Langer Tastendruck</string>
+    <string name="dev_setting_long_press_menu">Langer Druck Menüfunktion</string>
+    <string name="dev_setting_short_power">Kurzer Power-Tastendruck</string>
+    <string name="dev_setting_tilt_turn">Umblättern durch Neigen</string>
+    <string name="dev_setting_quick_return_footnotes">Schnell-Rückkehr aus Fußnoten</string>
+    <string name="dev_setting_time_to_sleep">Automatischer Ruhezustand nach</string>
+    <string name="dev_setting_show_hidden">Versteckte Dateien anzeigen</string>
+    <string name="dev_setting_use_metadata">Buch-Metadaten nutzen</string>
+    <string name="dev_setting_clear_recent">Gelesene Bücher aus Verlauf entfernen</string>
+    <string name="dev_setting_move_finished">Gelesene Bücher in \'read\'-Ordner verschieben</string>
+    <string name="dev_setting_download_folder">Download-Verzeichnis</string>
+    <string name="dev_setting_send_metadata">Dokument-Metadaten an Sync senden</string>
+    <string name="dev_setting_doc_matching">Dokumenten-Abgleich</string>
+    <string name="dev_setting_sync_behavior">Synchronisations-Richtung</string>
+    <string name="dev_setting_clock">Uhranzeige</string>
+    <string name="dev_setting_clock_format">Uhrzeit-Format</string>
+    <string name="dev_setting_time_zone">Zeitzone</string>
+    <string name="dev_setting_daylight_saving">Sommerzeit (DST)</string>
+    <string name="dev_setting_show_header">In Kopfzeile anzeigen</string>
+    <string name="dev_setting_battery">Batterie-Anzeige</string>
+    <string name="dev_setting_ko_user">KOReader Benutzername</string>
+    <string name="dev_setting_ko_pass">KOReader Passwort</string>
+    <string name="dev_setting_ko_url">KOReader Server URL</string>
+    <string name="dev_setting_bt_turner">Bluetooth-Blätterfernbedienung</string>
+    <string name="dev_setting_kerning">Kerning (Buchstabenabstand)</string>
+    <string name="dev_setting_dictionary">Wörterbuch (StarDict)</string>
+    <string name="dev_setting_highlights">Markierungen &amp; Notizen</string>
+    <string name="dev_setting_sync_clippings">Markierungen synchronisieren</string>
+    <string name="dev_setting_sync_bookmarks">Lesezeichen synchronisieren</string>
+    <string name="dev_font_error_open">Ausgewählte Schriftartdatei konnte nicht geöffnet werden</string>
+    <string name="dev_font_error_too_large">Schriftartdatei überschreitet das 30-MB-Limit</string>
+    <string name="dev_fonts_installed_label">Installierte Schriftfamilien</string>
+    <string name="dev_settings_load_error">Reader-Einstellungen konnten nicht geladen werden.</string>
+    <string name="dev_sleepscreen_section_title">Standby-Bildschirm (Sleep Screen)</string>
+    <string name="dev_sleepscreen_section_desc">Konvertiert ein Bild in ein 1-Bit-E-Ink-BMP und überträgt es direkt an deinen CrossPoint-Reader.</string>
+    <string name="dev_sleepscreen_btn_choose">Standby-Bild auswählen</string>
+    <string name="dev_sd_new_folder">Neuer Ordner</string>
+    <string name="dev_sd_new_folder_title">Ordner erstellen</string>
+    <string name="dev_sd_new_folder_label">Ordnername</string>
+    <string name="dev_sd_new_folder_error">Bitte gültigen Ordnernamen ohne Schrägstriche eingeben.</string>
+    <string name="dev_sd_btn_create">Erstellen</string>
+    <string name="dev_sd_folder_created">Ordner erstellt: %1$s</string>
+    <string name="dev_sd_folder_create_failed">Ordner konnte nicht erstellt werden</string>
+    <string name="dev_unit_px"> px</string>
+    <string name="dev_unit_pt"> pt</string>
+    <string name="dev_opt_clock_12h_short">12 Std.</string>
+    <string name="dev_opt_clock_24h_short">24 Std.</string>
+
+    <string-array name="dev_tz_labels">
+        <item>UTC-12:00 (Bakerinsel)</item>
+        <item>UTC-11:00 (Samoa)</item>
+        <item>UTC-10:00 (Hawaii)</item>
+        <item>UTC-09:00 (Alaska)</item>
+        <item>UTC-08:00 (Pazifik / Los Angeles)</item>
+        <item>UTC-07:00 (Mountain / Denver)</item>
+        <item>UTC-06:00 (Central / Chicago)</item>
+        <item>UTC-05:00 (Eastern / New York)</item>
+        <item>UTC-04:00 (Atlantik / Santiago)</item>
+        <item>UTC-03:00 (Buenos Aires, São Paulo)</item>
+        <item>UTC-02:00 (Mittelatlantik)</item>
+        <item>UTC-01:00 (Azoren, Kap Verde)</item>
+        <item>UTC±00:00 (London, Dublin, Lissabon)</item>
+        <item>UTC+01:00 (Berlin, Paris, Rom, Wien)</item>
+        <item>UTC+02:00 (Kairo, Helsinki, Athen)</item>
+        <item>UTC+03:00 (Moskau, Istanbul, Riad)</item>
+        <item>UTC+04:00 (Dubai, Baku)</item>
+        <item>UTC+05:00 (Karatschi, Taschkent)</item>
+        <item>UTC+06:00 (Dhaka, Almaty)</item>
+        <item>UTC+07:00 (Bangkok, Jakarta)</item>
+        <item>UTC+08:00 (Singapur, Peking, Perth)</item>
+        <item>UTC+09:00 (Tokio, Seoul)</item>
+        <item>UTC+10:00 (Sydney, Melbourne)</item>
+        <item>UTC+11:00 (Nouméa, Salomonen)</item>
+        <item>UTC+12:00 (Auckland, Fidschi)</item>
+        <item>UTC+13:00 (Tonga)</item>
+        <item>UTC+14:00 (Kiritimati)</item>
+    </string-array>
 </resources>

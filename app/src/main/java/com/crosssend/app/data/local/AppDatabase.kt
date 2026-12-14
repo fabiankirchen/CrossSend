@@ -17,13 +17,15 @@ class Converters {
     fun fromDocumentType(value: DocumentType): String = value.name
 
     @TypeConverter
-    fun toDocumentType(value: String): DocumentType = DocumentType.valueOf(value)
+    fun toDocumentType(value: String): DocumentType =
+        runCatching { DocumentType.valueOf(value) }.getOrDefault(DocumentType.ARTICLE)
 
     @TypeConverter
     fun fromSyncStatus(value: SyncStatus): String = value.name
 
     @TypeConverter
-    fun toSyncStatus(value: String): SyncStatus = SyncStatus.valueOf(value)
+    fun toSyncStatus(value: String): SyncStatus =
+        runCatching { SyncStatus.valueOf(value) }.getOrDefault(SyncStatus.PENDING_UPLOAD)
 
     @TypeConverter
     fun fromRenderMode(value: RenderMode): String = value.name
@@ -43,8 +45,8 @@ class Converters {
         FeedArticleEntity::class,
         DomainPreferenceEntity::class
     ],
-    version = 5,
-    exportSchema = false
+    version = 8,
+    exportSchema = true
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -129,6 +131,83 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `documents` ADD COLUMN `addedAt` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add missing composite/sort indexes on documents
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_documents_syncStatus_createdAt` ON `documents` (`syncStatus`, `createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_documents_type_syncStatus_createdAt` ON `documents` (`type`, `syncStatus`, `createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_documents_syncStatus_archivedAt` ON `documents` (`syncStatus`, `archivedAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_documents_renderMode` ON `documents` (`renderMode`)")
+
+                // 2. Add conditional HTTP caching columns on feeds
+                db.execSQL("ALTER TABLE `feeds` ADD COLUMN `etag` TEXT")
+                db.execSQL("ALTER TABLE `feeds` ADD COLUMN `lastModified` TEXT")
+
+                // 3. Rebuild feed_articles with sortTimestamp, ForeignKey CASCADE, and sort indexes
+                db.execSQL("DELETE FROM `feed_articles` WHERE `feedId` NOT IN (SELECT `id` FROM `feeds`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `feed_articles_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `feedId` INTEGER NOT NULL,
+                        `link` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `author` TEXT,
+                        `pubDate` TEXT,
+                        `publishedTimestamp` INTEGER NOT NULL DEFAULT 0,
+                        `description` TEXT,
+                        `contentHtml` TEXT NOT NULL,
+                        `imageUrlsJoined` TEXT NOT NULL DEFAULT '',
+                        `wordCount` INTEGER NOT NULL DEFAULT 0,
+                        `readingTimeMinutes` INTEGER NOT NULL DEFAULT 1,
+                        `fetchedAt` INTEGER NOT NULL DEFAULT 0,
+                        `sortTimestamp` INTEGER NOT NULL DEFAULT 0,
+                        FOREIGN KEY(`feedId`) REFERENCES `feeds`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `feed_articles_new` (
+                        `id`, `feedId`, `link`, `title`, `author`, `pubDate`,
+                        `publishedTimestamp`, `description`, `contentHtml`,
+                        `imageUrlsJoined`, `wordCount`, `readingTimeMinutes`,
+                        `fetchedAt`, `sortTimestamp`
+                    )
+                    SELECT
+                        `id`, `feedId`, `link`, `title`, `author`, `pubDate`,
+                        `publishedTimestamp`, `description`, `contentHtml`,
+                        `imageUrlsJoined`, `wordCount`, `readingTimeMinutes`,
+                        `fetchedAt`,
+                        CASE WHEN `publishedTimestamp` > 0 THEN `publishedTimestamp` ELSE `fetchedAt` END
+                    FROM `feed_articles`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `feed_articles`")
+                db.execSQL("ALTER TABLE `feed_articles_new` RENAME TO `feed_articles`")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_feed_articles_feedId_link` ON `feed_articles` (`feedId`, `link`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_feed_articles_feedId_sortTimestamp_id` ON `feed_articles` (`feedId`, `sortTimestamp`, `id`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_feed_articles_sortTimestamp_id` ON `feed_articles` (`sortTimestamp`, `id`)")
+            }
+        }
+
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP INDEX IF EXISTS `index_documents_syncStatus`")
+                db.execSQL("DROP INDEX IF EXISTS `index_documents_type`")
+                db.execSQL(
+                    "UPDATE `documents` SET `archivedAt` = `createdAt` WHERE `syncStatus` = 'ARCHIVED' AND `archivedAt` IS NULL"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_feeds_addedAt` ON `feeds` (`addedAt`)")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -136,7 +215,15 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "crosssend_database"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .build()
                 INSTANCE = instance
                 instance

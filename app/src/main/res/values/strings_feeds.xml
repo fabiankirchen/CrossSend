@@ -37,13 +37,12 @@
     <string name="feeds_no_articles_cached">No articles cached yet.</string>
     <string name="feeds_btn_refresh_now">Refresh now</string>
     <string name="feeds_badge_saved">Saved</string>
-    <string name="feeds_badge_epub">EPUB</string>
+    <string name="feeds_badge_new">New</string>
     <string name="feeds_btn_loading_older">Loading older articles…</string>
     <string name="feeds_btn_load_older" tools:ignore="PluralsCandidate">Load older articles (%1$d loaded)</string>
     <string name="feeds_all_articles_loaded">All available articles loaded (%1$d)</string>
     <string name="feeds_btn_saving">Saving…</string>
     <string name="feeds_btn_in_library">In library</string>
-    <string name="feeds_btn_save">Save</string>
     <string name="feeds_by_author">By %1$s</string>
     <plurals name="feeds_toast_older_loaded">
         <item quantity="one">Loaded %1$d older article</item>
@@ -156,4 +155,9 @@
     <string name="worker_sync_title">Syncing with CrossPoint…</string>
     <string name="feeds_cd_auto_sync_on">Auto-sync enabled</string>
     <string name="feeds_cd_auto_sync_off">Auto-sync paused</string>
+    <string name="feeds_cd_add_feed">Add feed</string>
+    <string name="feeds_cd_refresh">Refresh feeds</string>
+    <string name="feeds_action_send">Send</string>
+    <string name="feeds_article_saving">Saving…</string>
+    <string name="feeds_preview_format_label">Format</string>
 </resources>
